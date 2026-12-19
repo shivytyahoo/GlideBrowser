@@ -77,3 +77,25 @@ docs/            VIDEO_DOWNLOADER.md, STEALTH_ADBLOCK.md, VPN_INTEGRATION.md
 ## License / Note
 
 Only download videos you have the right to download, or that a site allows. No DRM bypass.
+
+## GlideBrowser Android (new, `android/`)
+
+A complete hand-written Android browser in plain Java — no Gradle, no
+Compose, no heavy libraries. Build with `./android/build.sh`
+(Android SDK build-tools only).
+
+- Tabs, incognito tabs, omnibox with history/bookmark suggestions,
+  speed-dial home page, bookmarks, history, downloads list
+- Built-in ad blocking (host blocklist) with blocked count
+- IP Chakra VPN built in: system-wide WARP (WireGuard) with verified
+  exit IP, ad-blocking DNS while connected, always-on/kill-switch
+  settings link
+- LinkGrab video download built in: an orange "⬇ Video" button appears
+  on pages with video; quality picker with real resolutions, YouTube
+  up to 8K, fastest-server choice, pause/resume/cancel, merged MP4
+  saved to `Downloads/GlideBrowser`
+- Desktop site toggle, find in page, fullscreen video, file uploads,
+  long-press link menu, share, dark Material-style UI
+
+The older Kotlin/Compose code in `androidApp/`/`shared/` is untouched;
+the desktop version will be built later.
