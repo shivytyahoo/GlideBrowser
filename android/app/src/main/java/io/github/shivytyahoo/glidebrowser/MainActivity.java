@@ -64,7 +64,10 @@ import android.widget.Toast;
 
 import io.github.shivytyahoo.glidebrowser.core.DashPlaylist;
 import io.github.shivytyahoo.glidebrowser.core.HlsPlaylist;
+import io.github.shivytyahoo.glidebrowser.core.PageSourceExtractor;
 import io.github.shivytyahoo.glidebrowser.core.YouTubeExtractor;
+import io.github.shivytyahoo.glidebrowser.vpn.PoolClient;
+import io.github.shivytyahoo.glidebrowser.vpn.StealthLink;
 
 import java.io.ByteArrayInputStream;
 import java.net.URLEncoder;
@@ -123,6 +126,8 @@ public class MainActivity extends Activity {
     private TextView downloadText;
     private ProgressBar downloadProgress;
     private Button pauseButton;
+    private boolean vpnPanelOpen;
+    private String vpnSearchQuery = "";
     private FrameLayout fullscreenContainer;
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
@@ -134,14 +139,53 @@ public class MainActivity extends Activity {
         String title = "New tab";
         boolean incognito;
         boolean desktop;
+        // Cached on the main thread at creation / UA toggle.
+        // Background probe threads must NEVER touch the WebView
+        // (getSettings() off-thread crashed 1.2.3: glide-derived /
+        // glide-api); they read this volatile copy instead.
+        volatile String userAgent;
         int blocked;
+        // Sniff/probe threads add candidates while the UI thread
+        // iterates them on download tap: this map MUST be
+        // synchronized and every iteration must use a snapshot,
+        // otherwise ConcurrentModificationException crashes the
+        // app the moment download is tapped on a busy page.
         final Map<String, Candidate> candidates =
-                new LinkedHashMap<String, Candidate>();
+                Collections.synchronizedMap(
+                        new LinkedHashMap<String, Candidate>());
+        // Currently playing <video> binding (exact-video download).
+        String playingSrc = "";
+        String playingTitle = "";
+        long playingDurationMs = -1;
+        int playingWidth;
+        int playingHeight;
+        boolean videoPlaying;
+        long playingUpdatedMs;
+        String lastSegmentUrl = "";
+        long lastSegmentMs;
+        // LinkGrab-depth sniff state: dedupe for media-request logs,
+        // segment-derived playlist probes, embed/API/page-source
+        // probes, and rejected-candidate logs.
+        final java.util.Set<String> mediaSeen =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> probedSegmentDirs =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> probedEmbeds =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> probedApis =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> pageSourceDone =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> rejectedSeen =
+                new java.util.HashSet<String>();
+        String lastBindLog = "";
+        int mseAppends;
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashGuard();
         store = new Store(this);
         getWindow().setStatusBarColor(COLOR_BG);
         getWindow().setNavigationBarColor(COLOR_BG);
@@ -248,6 +292,62 @@ public class MainActivity extends Activity {
         return d;
     }
 
+    private GradientDrawable roundedStroke(int color, int radiusDp,
+                                           int strokeColor) {
+        GradientDrawable d = rounded(color, radiusDp);
+        d.setStroke(Math.max(1, dp(1)), strokeColor);
+        return d;
+    }
+
+    /** Small status pill, e.g. VPN On / Off, adblock count. */
+    private TextView statusChip(String label, boolean on) {
+        TextView chip = text(label, 11, on ? COLOR_TEAL : COLOR_MUTED, true);
+        chip.setSingleLine(true);
+        chip.setPadding(dp(9), dp(4), dp(9), dp(4));
+        chip.setBackground(roundedStroke(on ? 0xFF123B36 : COLOR_SURFACE2,
+                20, on ? 0xFF1F5C52 : COLOR_SURFACE2));
+        return chip;
+    }
+
+    /** Rounded icon tile used across menu/settings/list rows. */
+    private TextView iconTile(String glyph, int bgColor, int fgColor) {
+        TextView tile = text(glyph, 19, fgColor, false);
+        tile.setGravity(Gravity.CENTER);
+        tile.setBackground(rounded(bgColor, 14));
+        return tile;
+    }
+
+    private TextView sectionTitle(String title) {
+        TextView t = text(title, 13, COLOR_MUTED, true);
+        t.setLetterSpacing(0.08f);
+        return t;
+    }
+
+    private LinearLayout emptyState(String glyph, String title,
+                                    String subtitle) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackground(rounded(COLOR_SURFACE, 18));
+        box.setPadding(dp(20), dp(26), dp(20), dp(26));
+        TextView icon = text(glyph, 30, COLOR_TEAL, false);
+        icon.setGravity(Gravity.CENTER);
+        box.addView(icon);
+        TextView head = text(title, 16, COLOR_TEXT, true);
+        head.setGravity(Gravity.CENTER);
+        box.addView(head, matchWrap(10));
+        TextView sub = text(subtitle, 13, COLOR_MUTED, false);
+        sub.setGravity(Gravity.CENTER);
+        box.addView(sub, matchWrap(4));
+        return box;
+    }
+
+    private void styleDialog(AlertDialog dialog) {
+        if (dialog == null || dialog.getWindow() == null) return;
+        dialog.getWindow().setBackgroundDrawable(
+                rounded(COLOR_SURFACE, 20));
+    }
+
     private TextView text(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
@@ -265,7 +365,8 @@ public class MainActivity extends Activity {
         b.setTextSize(15);
         b.setTextColor(primary ? COLOR_ACCENT_TEXT : COLOR_TEXT);
         b.setBackground(rounded(primary ? COLOR_ACCENT : COLOR_SURFACE2, 14));
-        b.setPadding(dp(10), dp(10), dp(10), dp(10));
+        b.setPadding(dp(14), dp(11), dp(14), dp(11));
+        b.setMinHeight(dp(44));
         return b;
     }
 
@@ -298,7 +399,7 @@ public class MainActivity extends Activity {
         LinearLayout omniBox = new LinearLayout(this);
         omniBox.setOrientation(LinearLayout.HORIZONTAL);
         omniBox.setGravity(Gravity.CENTER_VERTICAL);
-        omniBox.setBackground(rounded(COLOR_SURFACE, 24));
+        omniBox.setBackground(roundedStroke(COLOR_SURFACE, 24, COLOR_SURFACE2));
         omniBox.setPadding(dp(14), 0, dp(6), 0);
         lockView = text("⌂", 15, COLOR_TEAL, false);
         omniBox.addView(lockView);
@@ -385,6 +486,9 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         videoChip = button("⬇ Video", true);
+        videoChip.setBackground(roundedStroke(COLOR_ACCENT, 24, 0xFFFF9A4D));
+        videoChip.setTextSize(15);
+        videoChip.setPadding(dp(18), dp(10), dp(18), dp(10));
         videoChip.setVisibility(View.GONE);
         FrameLayout.LayoutParams chipParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -449,8 +553,9 @@ public class MainActivity extends Activity {
         downloadBar = new LinearLayout(this);
         downloadBar.setOrientation(LinearLayout.VERTICAL);
         downloadBar.setBackgroundColor(COLOR_SURFACE);
-        downloadBar.setPadding(dp(14), dp(8), dp(14), dp(10));
-        downloadText = text("", 14, COLOR_TEXT, false);
+        downloadBar.setPadding(dp(16), dp(12), dp(16), dp(12));
+        downloadText = text("", 14, COLOR_TEXT, true);
+        downloadText.setSingleLine(true);
         downloadBar.addView(downloadText);
         downloadProgress = new ProgressBar(this, null,
                 android.R.attr.progressBarStyleHorizontal);
@@ -503,17 +608,23 @@ public class MainActivity extends Activity {
         homeBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { loadInTab(tab(), HOME); }
         });
-        tabsButton = iconButton("▦ 1");
-        tabsButton.setTextSize(16);
-        tabsButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showTabSwitcher(); }
-        });
-        TextView menuBtn = iconButton("⋮");
-        menuBtn.setTextSize(24);
+        TextView menuBtn = iconButton("☰");
+        menuBtn.setTextSize(22);
         menuBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showMenu(); }
         });
-        View[] bottomItems = {backButton, forwardButton, homeBtn, tabsButton, menuBtn};
+        TextView downloadBtn = iconButton("⬇");
+        downloadBtn.setTextSize(20);
+        downloadBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showDownloadsPanel(); }
+        });
+        tabsButton = iconButton("1");
+        tabsButton.setTextSize(15);
+        tabsButton.setBackground(rounded(COLOR_SURFACE2, 8));
+        tabsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showTabSwitcher(); }
+        });
+        View[] bottomItems = {backButton, homeBtn, menuBtn, downloadBtn, tabsButton};
         for (View item : bottomItems) {
             bottom.addView(item, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -560,22 +671,38 @@ public class MainActivity extends Activity {
         LinearLayout home = new LinearLayout(this);
         home.setOrientation(LinearLayout.VERTICAL);
         home.setPadding(dp(22), dp(36), dp(22), dp(24));
-        home.setBackgroundColor(COLOR_BG);
-        TextView logo = text("Glide", 44, COLOR_TEXT, true);
+        GradientDrawable gradient = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF1D7A8C, 0xFF173B4A, COLOR_BG});
+        home.setBackground(gradient);
+        TextView logo = text("GlideBrowser", 34, COLOR_TEXT, true);
         logo.setGravity(Gravity.CENTER);
         home.addView(logo);
         TextView sub = text("Fast, light, ad-blocked. Video download built in.",
                 14, COLOR_MUTED, false);
         sub.setGravity(Gravity.CENTER);
-        home.addView(sub, matchWrap(2));
+        home.addView(sub, matchWrap(4));
+        LinearLayout homeChips = new LinearLayout(this);
+        homeChips.setOrientation(LinearLayout.HORIZONTAL);
+        homeChips.setGravity(Gravity.CENTER);
+        homeChips.addView(statusChip(VpnController.isConnected()
+                ? "🛡 VPN On" : "🛡 VPN Off", VpnController.isConnected()));
+        TextView adChip = statusChip(store.adBlock()
+                ? "🚫 Adblock On" : "🚫 Adblock Off", store.adBlock());
+        LinearLayout.LayoutParams adChipParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        adChipParams.leftMargin = dp(8);
+        homeChips.addView(adChip, adChipParams);
+        home.addView(homeChips, matchWrap(14));
 
         final EditText search = new EditText(this);
-        search.setHint("Search the web");
+        search.setHint("🛡  Search the web");
         search.setHintTextColor(COLOR_MUTED);
         search.setTextColor(COLOR_TEXT);
         search.setTextSize(16);
         search.setSingleLine(true);
-        search.setBackground(rounded(COLOR_SURFACE, 26));
+        search.setBackground(roundedStroke(COLOR_SURFACE, 26, COLOR_SURFACE2));
         search.setPadding(dp(20), dp(14), dp(20), dp(14));
         search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         search.setOnEditorActionListener(new TextView.OnEditorActionListener() {
@@ -597,7 +724,7 @@ public class MainActivity extends Activity {
                 {"Wikipedia", "https://www.wikipedia.org"},
                 {"Reddit", "https://www.reddit.com"},
                 {"Amazon", "https://www.amazon.in"}};
-        home.addView(text("Speed dial", 15, COLOR_MUTED, true), matchWrap(28));
+        home.addView(sectionTitle("SPEED DIAL"), matchWrap(28));
         for (int row = 0; row < dials.length; row += 4) {
             LinearLayout line = new LinearLayout(this);
             line.setOrientation(LinearLayout.HORIZONTAL);
@@ -606,11 +733,15 @@ public class MainActivity extends Activity {
                 LinearLayout cell = new LinearLayout(this);
                 cell.setOrientation(LinearLayout.VERTICAL);
                 cell.setGravity(Gravity.CENTER);
-                TextView circle = text(dial[0].substring(0, 1), 22,
+                int[] dialColors = {0xFFFF7A1A, 0xFF2DD4BF, 0xFF5B8DEF,
+                        0xFFE8EAF0, 0xFFFF5C8A, 0xFF9AA3B2, 0xFFFF8A3D,
+                        0xFFFFB84D};
+                TextView circle = text(dial[0].substring(0, 1), 20,
                         COLOR_ACCENT_TEXT, true);
                 circle.setGravity(Gravity.CENTER);
-                circle.setBackground(rounded(COLOR_ACCENT, 28));
-                cell.addView(circle, new LinearLayout.LayoutParams(dp(56), dp(56)));
+                circle.setBackground(rounded(
+                        dialColors[col % dialColors.length], 16));
+                cell.addView(circle, new LinearLayout.LayoutParams(dp(54), dp(54)));
                 TextView name = text(dial[0], 12, COLOR_TEXT, false);
                 name.setGravity(Gravity.CENTER);
                 cell.addView(name, matchWrap(6));
@@ -626,7 +757,7 @@ public class MainActivity extends Activity {
             home.addView(line, matchWrap(4));
         }
 
-        home.addView(text("Bookmarks", 15, COLOR_MUTED, true), matchWrap(24));
+        home.addView(sectionTitle("BOOKMARKS"), matchWrap(24));
         final LinearLayout bookmarkRow = new LinearLayout(this);
         bookmarkRow.setOrientation(LinearLayout.HORIZONTAL);
         HorizontalScrollView hscroll = new HorizontalScrollView(this);
@@ -651,7 +782,7 @@ public class MainActivity extends Activity {
         row.removeAllViews();
         List<Store.Entry> marks = store.bookmarks();
         if (marks.isEmpty()) {
-            row.addView(text("No bookmarks yet. Use ⋮ → Add bookmark.",
+            row.addView(text("No bookmarks yet — tap ☆ in the menu on any page.",
                     13, COLOR_MUTED, false));
             return;
         }
@@ -742,6 +873,11 @@ public class MainActivity extends Activity {
         t.url = url;
         t.candidates.clear();
         t.blocked = 0;
+        t.playingSrc = "";
+        t.playingTitle = "";
+        t.playingDurationMs = -1;
+        t.videoPlaying = false;
+        t.lastSegmentUrl = "";
         if (HOME.equals(url)) {
             t.title = t.incognito ? "Incognito" : "New tab";
             if (t == tab()) showTab(currentTab);
@@ -801,7 +937,7 @@ public class MainActivity extends Activity {
 
     private void updateChrome() {
         Tab t = tab();
-        tabsButton.setText("▦ " + tabs.size());
+        tabsButton.setText(String.valueOf(tabs.size()));
         backButton.setTextColor(t != null && t.web.canGoBack()
                 ? COLOR_TEXT : COLOR_MUTED);
         forwardButton.setTextColor(t != null && t.web.canGoForward()
@@ -816,14 +952,177 @@ public class MainActivity extends Activity {
             return;
         }
         boolean youtube = YouTubeExtractor.videoId(t.url) != null;
-        int count = t.candidates.size();
-        if (youtube || count > 0) {
-            videoChip.setText(youtube ? "⬇ Video"
-                    : "⬇ Video (" + count + ")");
+        // The chip shows immediately on strong sniffed candidates.
+        // Background verification only ranks them for the download
+        // choice; a failed/inconclusive probe never hides the chip
+        // while a video is playing.
+        int count = 0;
+        Candidate bound = null;
+        for (Candidate c : candidateSnapshot(t)) {
+            if (c.chipWorthy()) count++;
+            if (c.boundToPlaying && !candidateExcluded(c)) bound = c;
+        }
+        if (youtube || count > 0 || t.videoPlaying) {
+            videoChip.setText(bound != null && bound.height > 0
+                    ? "⬇ Video " + bound.height + "p"
+                    : count > 1 ? "⬇ Video (" + count + ")" : "⬇ Video");
             videoChip.setVisibility(View.VISIBLE);
         } else {
             videoChip.setVisibility(View.GONE);
         }
+    }
+
+    /**
+     * Bind candidates to the exact playing <video>: exact currentSrc
+     * match first, then master/variant relationship, then fresh
+     * segment activity (MSE/blob players), then duration match.
+     * The bound stream ranks first for download, so an ad or another
+     * video on the page is never chosen over the playing one.
+     */
+    /** Thread-safe snapshot of a tab's candidates for iteration. */
+    private static List<Candidate> candidateSnapshot(Tab t) {
+        if (t == null) return new ArrayList<Candidate>();
+        synchronized (t.candidates) {
+            return new ArrayList<Candidate>(t.candidates.values());
+        }
+    }
+
+    private void rebindPlaying(Tab t) {
+        if (t == null) return;
+        Candidate best = null;
+        String bestNote = "";
+        int bestRank = -1;
+        long now = System.currentTimeMillis();
+        for (Candidate c : candidateSnapshot(t)) {
+            if (candidateExcluded(c)) continue;
+            int rank = -1;
+            String note = "";
+            if (t.playingSrc.length() > 0
+                    && sameStream(c.url, t.playingSrc)) {
+                rank = 100;
+                note = "exact currentSrc";
+            } else if (t.playingSrc.length() > 0) {
+                for (String variant : new ArrayList<String>(c.variantUrls)) {
+                    if (sameStream(variant, t.playingSrc)) {
+                        rank = 90;
+                        note = "master of playing variant";
+                        break;
+                    }
+                }
+            }
+            if (rank < 0 && t.lastSegmentUrl.length() > 0
+                    && now - t.lastSegmentMs < 20000
+                    && t.lastSegmentUrl.startsWith(c.directoryPrefix())) {
+                rank = 80;
+                note = "segments feeding player (MSE/blob)";
+            }
+            if (rank < 0 && c.fromVideoElement) {
+                rank = 60;
+                note = "from playing video element";
+            }
+            if (t.playingDurationMs > 0 && c.durationMs > 0) {
+                long diff = Math.abs(c.durationMs - t.playingDurationMs);
+                long tolerance = Math.max(5000, t.playingDurationMs / 33);
+                if (diff <= tolerance && rank >= 0) {
+                    rank += 15;
+                    note += " + duration match";
+                } else if (diff > t.playingDurationMs / 5 && rank < 90) {
+                    // A very different duration is another video/ad.
+                    rank = -1;
+                    note = "";
+                }
+            }
+            if (rank > bestRank) {
+                bestRank = rank;
+                best = c;
+                bestNote = note;
+            }
+        }
+        if (best == null && (t.videoPlaying
+                || t.playingSrc.length() > 0)) {
+            String signature = t.playingSrc + "|" + t.candidates.size()
+                    + "|" + t.lastSegmentUrl;
+            if (!signature.equals(t.lastBindLog)) {
+                t.lastBindLog = signature;
+                DownloadEngine.logCandidate("BIND none candidates="
+                        + t.candidates.size() + " playingSrc="
+                        + t.playingSrc + " durationMs="
+                        + t.playingDurationMs + " lastSegment="
+                        + SniffLogic.mediaLogLine("segment",
+                                t.lastSegmentUrl));
+            }
+        }
+        for (Candidate c : candidateSnapshot(t)) {
+            boolean bound = c == best && bestRank >= 0;
+            if (bound && !c.boundToPlaying) {
+                DownloadEngine.logCandidate("BIND playing video -> "
+                        + c.url + " (" + bestNote + ") title="
+                        + t.playingTitle + " durationMs="
+                        + t.playingDurationMs + " " + t.playingWidth
+                        + "x" + t.playingHeight);
+            }
+            c.boundToPlaying = bound;
+            if (bound) c.bindNote = bestNote;
+        }
+    }
+
+    private static boolean sameStream(String a, String b) {
+        if (a == null || b == null) return false;
+        if (a.equals(b)) return true;
+        return stripQuery(a).equals(stripQuery(b));
+    }
+
+    private static String stripQuery(String url) {
+        int q = url.indexOf('?');
+        return q >= 0 ? url.substring(0, q) : url;
+    }
+
+    private static String hostOf(String url) {
+        try {
+            String host = new java.net.URL(url).getHost();
+            return host == null ? "" : host;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Ad host / ad-creative / popunder navigation target. */
+    private static boolean isAdNavigation(String url) {
+        return AdShield.isAdNavigation(url)
+                || PageSourceExtractor.isAdCreativeUrl(url);
+    }
+
+    /**
+     * Never downloadable / never "Playing now": hard-rejected,
+     * proven short/tiny, or an ad-pattern URL that somehow became a
+     * candidate. Logged once per candidate with the reason.
+     */
+    private boolean candidateExcluded(Candidate c) {
+        if (c == null || c.url == null) return true;
+        String reason = null;
+        if (c.hardRejected()) {
+            reason = "probe rejected: " + c.probeNote;
+        } else if (c.provenShortOrTiny()) {
+            reason = "proven short/tiny durationMs=" + c.durationMs
+                    + " size=" + c.sizeBytes;
+        } else if (DownloadEngine.isSampleOrAd(c.url)
+                || AdBlock.isAd(c.url) || isAdNavigation(c.url)) {
+            reason = "ad-pattern URL";
+        }
+        if (reason == null) return false;
+        if (!c.exclusionLogged) {
+            c.exclusionLogged = true;
+            DownloadEngine.logCandidate("REJECT excluded (" + reason
+                    + ") bound=" + c.boundToPlaying + " " + c.url);
+        }
+        return true;
+    }
+
+    private Candidate boundCandidate(Tab t) {
+        for (Candidate c : candidateSnapshot(t)) {
+            if (c.boundToPlaying && !candidateExcluded(c)) return c;
+        }
+        return null;
     }
 
     private void hideKeyboard() {
@@ -888,7 +1187,7 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setSupportMultipleWindows(true);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         if (Build.VERSION.SDK_INT >= 26) {
             s.setSafeBrowsingEnabled(true);
         }
@@ -917,12 +1216,14 @@ public class MainActivity extends Activity {
         return web;
     }
 
+    /** Main thread only: sets UA and caches it for probe threads. */
     private void applyUserAgent(Tab t, WebView web) {
         if (t.desktop) {
             web.getSettings().setUserAgentString(DESKTOP_UA);
         } else {
             web.getSettings().setUserAgentString(null);
         }
+        t.userAgent = web.getSettings().getUserAgentString();
     }
 
     public final class Bridge {
@@ -932,41 +1233,464 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void addStream(final String url) {
             handler.post(new Runnable() {
-                @Override public void run() { addCandidate(tab, url); }
+                @Override public void run() { addCandidate(tab, url, false); }
+            });
+        }
+
+        /** Stream taken straight from a <video> element. */
+        @JavascriptInterface
+        public void addVideoStream(final String url) {
+            handler.post(new Runnable() {
+                @Override public void run() { addCandidate(tab, url, true); }
+            });
+        }
+
+        /**
+         * Stream with its frame's URL as referer: an embed iframe's
+         * stream needs the embed origin, not the top page (LinkGrab
+         * candidate pageUrl rule).
+         */
+        @JavascriptInterface
+        public void addStreamFrom(final String url, final String referer,
+                                  final int fromVideo) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    addCandidate(tab, url, fromVideo != 0, referer);
+                }
+            });
+        }
+
+        /** Cross-origin embed iframe: probe it natively (source+API). */
+        @JavascriptInterface
+        public void addEmbed(final String url) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    probeEmbedPage(tab, url, tab.url);
+                }
+            });
+        }
+
+        /** MSE/blob player activity (playlist hidden behind blob:). */
+        @JavascriptInterface
+        public void reportMse(final String info) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    tab.mseAppends++;
+                    if (tab.mseAppends <= 3 || tab.mseAppends % 20 == 0) {
+                        DownloadEngine.logCandidate("MSE " + info
+                                + " segment=" + SniffLogic.mediaLogLine(
+                                        "segment", tab.lastSegmentUrl));
+                    }
+                    rebindPlaying(tab);
+                    if (tab == tab()) updateVideoChip();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void logSniff(final String line) {
+            if (line != null && line.length() > 0) {
+                DownloadEngine.logCandidate("SNIFF " + line);
+            }
+        }
+
+        /** Click-ad blocked in page JS (popup/overlay/redirect). */
+        @JavascriptInterface
+        public void reportBlocked(final String kind, final String url) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    tab.blocked++;
+                    DownloadEngine.logCandidate("BLOCKED " + kind
+                            + " host=" + hostOf(url) + " " + url);
+                    if (tab == tab()) updateVideoChip();
+                }
+            });
+        }
+
+        /** Legit window.open allowed by page JS: open as a tab. */
+        @JavascriptInterface
+        public void openTab(final String url) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    if (url == null || !url.startsWith("http")) return;
+                    if (store.adBlock() && isAdNavigation(url)) {
+                        tab.blocked++;
+                        DownloadEngine.logCandidate("BLOCKED popup host="
+                                + hostOf(url) + " " + url);
+                        return;
+                    }
+                    MainActivity.this.openTab(url, tab.incognito);
+                }
+            });
+        }
+
+        /** The exact playing video: src, title, duration, size. */
+        @JavascriptInterface
+        public void reportPlaying(final String src, final String title,
+                                  final double durationSec,
+                                  final int width, final int height,
+                                  final boolean playing) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    boolean changed = !String.valueOf(src)
+                            .equals(tab.playingSrc)
+                            || tab.videoPlaying != playing;
+                    tab.playingSrc = src == null ? "" : src;
+                    if (title != null && title.trim().length() > 0) {
+                        tab.playingTitle = title.trim();
+                    }
+                    tab.playingDurationMs = durationSec > 0
+                            && durationSec != Double.POSITIVE_INFINITY
+                            ? (long) (durationSec * 1000) : -1;
+                    tab.playingWidth = width;
+                    tab.playingHeight = height;
+                    tab.videoPlaying = playing;
+                    tab.playingUpdatedMs = System.currentTimeMillis();
+                    if (changed) {
+                        DownloadEngine.logCandidate("PLAYING src="
+                                + tab.playingSrc + " title="
+                                + tab.playingTitle + " durationMs="
+                                + tab.playingDurationMs + " " + width
+                                + "x" + height + " playing=" + playing);
+                    }
+                    if (tab.playingSrc.startsWith("http")) {
+                        addCandidate(tab, tab.playingSrc, true);
+                    }
+                    rebindPlaying(tab);
+                    if (tab == tab()) updateVideoChip();
+                }
             });
         }
     }
 
     private static final String SNIFF_JS =
-            "(function(){try{"
-            + "if(window.__glideSniff)return;window.__glideSniff=1;"
-            + "function send(u){try{if(u&&typeof u==='string'"
-            + "&&(u.indexOf('http')===0))GlideBridge.addStream(u);}catch(e){}}"
-            + "function scan(){try{"
-            + "document.querySelectorAll('video,source').forEach(function(el){"
-            + "send(el.src||el.currentSrc);});"
-            + "performance.getEntriesByType('resource').forEach(function(r){"
-            + "send(r.name);});"
-            + "if(window.jwplayer){try{var p=jwplayer().getPlaylist();"
-            + "if(p&&p[0]&&p[0].sources)p[0].sources.forEach(function(s){send(s.file);});"
-            + "}catch(e){}}"
-            + "}catch(e){}}"
-            + "var of=window.fetch;if(of){window.fetch=function(){"
-            + "var a=arguments;try{send(typeof a[0]==='string'?a[0]:(a[0]&&a[0].url));}catch(e){}"
-            + "return of.apply(this,a).then(function(r){try{var c=r.clone();"
-            + "c.text().then(function(tx){scanText(tx);}).catch(function(){});}catch(e){}"
-            + "return r;});};}"
-            + "var xo=XMLHttpRequest.prototype.open;"
-            + "XMLHttpRequest.prototype.open=function(m,u){send(u);"
-            + "this.addEventListener('load',function(){try{scanText(this.responseText);}catch(e){}});"
-            + "return xo.apply(this,arguments);};"
-            + "function scanText(tx){if(!tx||tx.length>3000000)return;"
-            + "var re=/https?:\\\\/\\\\/[^\\s\"'<>\\\\]+/g;var m;"
-            + "while((m=re.exec(tx))!==null){var u=m[0];"
-            + "if(/m3u8|\\.mpd|\\.mp4|\\.webm|playlist\\.txt|index\\.txt/.test(u))send(u);}}"
-            + "scan();setInterval(scan,3000);"
-            + "document.addEventListener('play',scan,true);"
-            + "}catch(e){}})();";
+            "(function(){\n"
+            + "function install(win){\n"
+            + "  try{\n"
+            + "    if(!win||win.__glideSniff)return;\n"
+            + "    win.__glideSniff=1;\n"
+            + "    var doc=win.document;\n"
+            + "    function abs(u){try{return new win.URL(u,win.location.href).href;}catch(e){return u;}}\n"
+            + "    function send(u,fromVideo){\n"
+            + "      try{\n"
+            + "        if(!u||typeof u!=='string')return;\n"
+            + "        var a=abs(u);\n"
+            + "        if(a.indexOf('http')!==0)return;\n"
+            + "        GlideBridge.addStreamFrom(a,win.location.href,fromVideo?1:0);\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    function sendEmbed(u){\n"
+            + "      try{\n"
+            + "        if(!u||typeof u!=='string')return;\n"
+            + "        var a=abs(u);\n"
+            + "        if(a.indexOf('http')===0)GlideBridge.addEmbed(a);\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    function scanText(tx){\n"
+            + "      try{\n"
+            + "        if(!tx||typeof tx!=='string'||tx.length>3000000)return;\n"
+            + "        var clean=tx.split('\\\\/').join('/');\n"
+            + "        var re=/https?:\\/\\/[^\\s\"'<>\\\\]+?\\.(?:m3u8|mpd|mp4|webm|mov|m4v|mp3|m4a)(?:\\?[^\\s\"'<>\\\\]*)?/gi;\n"
+            + "        var m;\n"
+            + "        while((m=re.exec(clean))!==null)send(m[0],false);\n"
+            + "        var re2=/https?:\\/\\/[^\\s\"'<>\\\\]+?\\/(?:playlist|index|master|manifest)\\.txt(?:\\?[^\\s\"'<>\\\\]*)?/gi;\n"
+            + "        while((m=re2.exec(clean))!==null)send(m[0],false);\n"
+            + "        var re3=/https?:\\/\\/[^\\s\"'<>\\\\]+?\\/(?:e|v|embed)\\/[^\\s\"'<>\\\\]+/gi;\n"
+            + "        while((m=re3.exec(clean))!==null)sendEmbed(m[0]);\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    // fetch / XHR hooks + response-body scan (LinkGrab method).\n"
+            + "    try{\n"
+            + "      var of=win.fetch;\n"
+            + "      if(of&&!of.__glideWrapped){\n"
+            + "        var wrappedFetch=function(){\n"
+            + "          var a=arguments;\n"
+            + "          try{send(typeof a[0]==='string'?a[0]:(a[0]&&a[0].url),false);}catch(e){}\n"
+            + "          var pr=of.apply(this,a);\n"
+            + "          try{\n"
+            + "            pr.then(function(r){\n"
+            + "              try{\n"
+            + "                var c=r.clone();\n"
+            + "                c.text().then(function(tx){scanText(tx);}).catch(function(){});\n"
+            + "              }catch(e){}\n"
+            + "            }).catch(function(){});\n"
+            + "          }catch(e){}\n"
+            + "          return pr;\n"
+            + "        };\n"
+            + "        wrappedFetch.__glideWrapped=1;\n"
+            + "        win.fetch=wrappedFetch;\n"
+            + "      }\n"
+            + "    }catch(e){}\n"
+            + "    try{\n"
+            + "      var xo=win.XMLHttpRequest.prototype.open;\n"
+            + "      if(xo&&!xo.__glideWrapped){\n"
+            + "        var wrappedOpen=function(m,u){\n"
+            + "          send(u,false);\n"
+            + "          try{\n"
+            + "            this.addEventListener('load',function(){\n"
+            + "              try{scanText(this.responseText);}catch(e){}\n"
+            + "            });\n"
+            + "          }catch(e){}\n"
+            + "          return xo.apply(this,arguments);\n"
+            + "        };\n"
+            + "        wrappedOpen.__glideWrapped=1;\n"
+            + "        win.XMLHttpRequest.prototype.open=wrappedOpen;\n"
+            + "      }\n"
+            + "    }catch(e){}\n"
+            + "    // MSE: blob: players hide the playlist; record MediaSource use so\n"
+            + "    // native segment activity can bind/derive the real playlist.\n"
+            + "    try{\n"
+            + "      var co=win.URL.createObjectURL;\n"
+            + "      if(co&&!co.__glideWrapped){\n"
+            + "        var wrappedCo=function(obj){\n"
+            + "          var url=co.apply(this,arguments);\n"
+            + "          try{\n"
+            + "            if(win.MediaSource&&obj instanceof win.MediaSource){\n"
+            + "              GlideBridge.reportMse('mediasource '+url);\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "          return url;\n"
+            + "        };\n"
+            + "        wrappedCo.__glideWrapped=1;\n"
+            + "        win.URL.createObjectURL=wrappedCo;\n"
+            + "      }\n"
+            + "    }catch(e){}\n"
+            + "    try{\n"
+            + "      if(win.SourceBuffer&&win.SourceBuffer.prototype.appendBuffer\n"
+            + "          &&!win.SourceBuffer.prototype.appendBuffer.__glideWrapped){\n"
+            + "        var ab=win.SourceBuffer.prototype.appendBuffer;\n"
+            + "        var appends=0;\n"
+            + "        var wrappedAb=function(){\n"
+            + "          appends++;\n"
+            + "          if(appends===1||appends%20===0){\n"
+            + "            try{GlideBridge.reportMse('appendBuffer x'+appends);}catch(e){}\n"
+            + "          }\n"
+            + "          return ab.apply(this,arguments);\n"
+            + "        };\n"
+            + "        wrappedAb.__glideWrapped=1;\n"
+            + "        win.SourceBuffer.prototype.appendBuffer=wrappedAb;\n"
+            + "      }\n"
+            + "    }catch(e){}\n"
+            + "    function report(){\n"
+            + "      try{\n"
+            + "        var best=null,bestScore=-1;\n"
+            + "        doc.querySelectorAll('video').forEach(function(v){\n"
+            + "          send(v.currentSrc,true);send(v.src,true);\n"
+            + "          v.querySelectorAll('source').forEach(function(el){send(el.src,true);});\n"
+            + "          var area=(v.videoWidth||0)*(v.videoHeight||0);\n"
+            + "          var playing=!v.paused&&!v.ended&&v.readyState>2;\n"
+            + "          var score=area+(playing?1e12:0);\n"
+            + "          if(score>bestScore){bestScore=score;best=v;}\n"
+            + "        });\n"
+            + "        doc.querySelectorAll('source').forEach(function(el){send(el.src,true);});\n"
+            + "        if(best){\n"
+            + "          var title=doc.title||'';\n"
+            + "          try{\n"
+            + "            if(win.navigator.mediaSession&&win.navigator.mediaSession.metadata\n"
+            + "                &&win.navigator.mediaSession.metadata.title){\n"
+            + "              title=win.navigator.mediaSession.metadata.title;\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "          GlideBridge.reportPlaying(best.currentSrc||best.src||'',title,\n"
+            + "            best.duration||0,best.videoWidth||0,best.videoHeight||0,\n"
+            + "            !best.paused&&!best.ended&&best.readyState>2);\n"
+            + "        }\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    function scanPlayers(){\n"
+            + "      // JW Player: every instance, every playlist item/source.\n"
+            + "      try{\n"
+            + "        if(win.jwplayer){\n"
+            + "          var ids=[null];\n"
+            + "          doc.querySelectorAll('[id]').forEach(function(el){\n"
+            + "            if(el.id)ids.push(el.id);\n"
+            + "          });\n"
+            + "          ids.forEach(function(id){\n"
+            + "            try{\n"
+            + "              var p=id?win.jwplayer(id):win.jwplayer();\n"
+            + "              if(!p||!p.getPlaylist)return;\n"
+            + "              var pl=p.getPlaylist();\n"
+            + "              if(pl)pl.forEach(function(it){\n"
+            + "                if(it.file)send(it.file,true);\n"
+            + "                if(it.sources)it.sources.forEach(function(s){send(s.file,true);});\n"
+            + "              });\n"
+            + "              if(p.getPlaylistItem){\n"
+            + "                var cur=p.getPlaylistItem();\n"
+            + "                if(cur){\n"
+            + "                  if(cur.file)send(cur.file,true);\n"
+            + "                  if(cur.sources)cur.sources.forEach(function(s){send(s.file,true);});\n"
+            + "                }\n"
+            + "              }\n"
+            + "            }catch(e){}\n"
+            + "          });\n"
+            + "        }\n"
+            + "      }catch(e){}\n"
+            + "      // video.js\n"
+            + "      try{\n"
+            + "        if(win.videojs){\n"
+            + "          var players=[];\n"
+            + "          try{\n"
+            + "            if(win.videojs.getPlayers){\n"
+            + "              var gp=win.videojs.getPlayers();\n"
+            + "              Object.keys(gp).forEach(function(k){players.push(gp[k]);});\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "          try{\n"
+            + "            if(win.videojs.players){\n"
+            + "              Object.keys(win.videojs.players).forEach(function(k){\n"
+            + "                players.push(win.videojs.players[k]);\n"
+            + "              });\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "          players.forEach(function(p){\n"
+            + "            try{\n"
+            + "              if(!p)return;\n"
+            + "              if(p.currentSrc)send(p.currentSrc(),true);\n"
+            + "              if(p.src){var s=p.src();if(typeof s==='string')send(s,true);}\n"
+            + "              if(p.currentSources)p.currentSources().forEach(function(s){send(s.src,true);});\n"
+            + "            }catch(e){}\n"
+            + "          });\n"
+            + "        }\n"
+            + "      }catch(e){}\n"
+            + "      // Plyr\n"
+            + "      try{\n"
+            + "        doc.querySelectorAll('.plyr').forEach(function(el){\n"
+            + "          try{\n"
+            + "            var p=el.plyr;\n"
+            + "            if(p&&p.source&&p.source.sources){\n"
+            + "              p.source.sources.forEach(function(s){send(s.src,true);});\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "        });\n"
+            + "        if(win.Plyr&&win.Plyr.instances){\n"
+            + "          win.Plyr.instances.forEach(function(p){\n"
+            + "            try{\n"
+            + "              if(p.source&&p.source.sources){\n"
+            + "                p.source.sources.forEach(function(s){send(s.src,true);});\n"
+            + "              }\n"
+            + "            }catch(e){}\n"
+            + "          });\n"
+            + "        }\n"
+            + "      }catch(e){}\n"
+            + "      // hls.js / dash.js / shaka / Clappr / Flowplayer globals.\n"
+            + "      try{\n"
+            + "        ['hls','player','dashPlayer','shakaPlayer','clapprPlayer','flowplayer']\n"
+            + "        .forEach(function(name){\n"
+            + "          try{\n"
+            + "            var p=win[name];\n"
+            + "            if(!p)return;\n"
+            + "            if(typeof p==='function')return;\n"
+            + "            if(p.url)send(p.url,true);\n"
+            + "            if(p.src&&typeof p.src==='string')send(p.src,true);\n"
+            + "            if(p.getSource)send(p.getSource(),true);\n"
+            + "            if(p.source&&typeof p.source==='string')send(p.source,true);\n"
+            + "            if(p._url)send(p._url,true);\n"
+            + "            if(p.config&&p.config.source)send(p.config.source,true);\n"
+            + "          }catch(e){}\n"
+            + "        });\n"
+            + "        if(win.flowplayer){\n"
+            + "          try{\n"
+            + "            var fp=win.flowplayer();\n"
+            + "            if(fp&&fp.video&&fp.video.src)send(fp.video.src,true);\n"
+            + "          }catch(e){}\n"
+            + "        }\n"
+            + "      }catch(e){}\n"
+            + "      // data-api / data-player / data-file style player configs.\n"
+            + "      try{\n"
+            + "        doc.querySelectorAll('[data-api],[data-player],[data-file],[data-src],[data-url],[data-embed],[data-server],[data-link]')\n"
+            + "        .forEach(function(el){\n"
+            + "          try{\n"
+            + "            ['data-file','data-src','data-url'].forEach(function(a){\n"
+            + "              var v=el.getAttribute(a);\n"
+            + "              if(v)send(v,true);\n"
+            + "            });\n"
+            + "            ['data-embed','data-server','data-link'].forEach(function(a){\n"
+            + "              var v=el.getAttribute(a);\n"
+            + "              if(v&&v.indexOf('http')===0)sendEmbed(v);\n"
+            + "            });\n"
+            + "            var api=el.getAttribute('data-api');\n"
+            + "            if(api){\n"
+            + "              var now=Date.now();\n"
+            + "              if(el.__glideApiAt&&now-el.__glideApiAt<10000)return;\n"
+            + "              el.__glideApiAt=now;\n"
+            + "              win.fetch(abs(api),{credentials:'include'})\n"
+            + "                .then(function(r){return r.text();})\n"
+            + "                .then(function(tx){scanText(tx);})\n"
+            + "                .catch(function(){});\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "        });\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    function scanFrames(){\n"
+            + "      try{\n"
+            + "        doc.querySelectorAll('iframe').forEach(function(f){\n"
+            + "          try{\n"
+            + "            if(f.src)sendEmbed(f.src);\n"
+            + "          }catch(e){}\n"
+            + "          try{\n"
+            + "            // Same-origin frame: install sniffing inside it too.\n"
+            + "            // Cross-origin throws; native side probes the embed URL\n"
+            + "            // (source + player API) and intercept sees its requests.\n"
+            + "            if(f.contentWindow)install(f.contentWindow);\n"
+            + "          }catch(e){}\n"
+            + "          try{\n"
+            + "            if(!f.__glideLoadHook){\n"
+            + "              f.__glideLoadHook=1;\n"
+            + "              f.addEventListener('load',function(){\n"
+            + "                try{if(f.src)sendEmbed(f.src);}catch(e){}\n"
+            + "                try{if(f.contentWindow)install(f.contentWindow);}catch(e){}\n"
+            + "              });\n"
+            + "            }\n"
+            + "          }catch(e){}\n"
+            + "        });\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    var lastScan=0;\n"
+            + "    function scan(){\n"
+            + "      var now=Date.now();\n"
+            + "      if(now-lastScan<700)return;\n"
+            + "      lastScan=now;\n"
+            + "      try{\n"
+            + "        report();\n"
+            + "        scanPlayers();\n"
+            + "        scanFrames();\n"
+            + "        try{\n"
+            + "          win.performance.getEntriesByType('resource').forEach(function(r){\n"
+            + "            send(r.name,false);\n"
+            + "          });\n"
+            + "        }catch(e){}\n"
+            + "        try{\n"
+            + "          var html=doc.documentElement.innerHTML;\n"
+            + "          if(html&&html.length<3000000)scanText(html);\n"
+            + "        }catch(e){}\n"
+            + "      }catch(e){}\n"
+            + "    }\n"
+            + "    try{\n"
+            + "      if(win.PerformanceObserver){\n"
+            + "        var po=new win.PerformanceObserver(function(list){\n"
+            + "          list.getEntries().forEach(function(r){send(r.name,false);});\n"
+            + "        });\n"
+            + "        po.observe({entryTypes:['resource']});\n"
+            + "      }\n"
+            + "    }catch(e){}\n"
+            + "    try{\n"
+            + "      if(win.MutationObserver&&doc.documentElement){\n"
+            + "        var mo=new win.MutationObserver(function(){scan();});\n"
+            + "        mo.observe(doc.documentElement,{childList:true,subtree:true});\n"
+            + "      }\n"
+            + "    }catch(e){}\n"
+            + "    scan();\n"
+            + "    win.setInterval(scan,1000);\n"
+            + "    doc.addEventListener('play',scan,true);\n"
+            + "    doc.addEventListener('playing',scan,true);\n"
+            + "    doc.addEventListener('loadedmetadata',scan,true);\n"
+            + "    doc.addEventListener('canplay',scan,true);\n"
+            + "  }catch(e){}\n"
+            + "}\n"
+            + "install(window);\n"
+            + "})();\n"
+            + "\n";
 
     private String cleanCandidateUrl(String raw) {
         if (raw == null) return null;
@@ -987,19 +1711,391 @@ public class MainActivity extends Activity {
     }
 
     private void addCandidate(Tab t, String rawUrl) {
+        addCandidate(t, rawUrl, false, null);
+    }
+
+    private void addCandidate(Tab t, String rawUrl,
+                              boolean fromVideoElement) {
+        addCandidate(t, rawUrl, fromVideoElement, null);
+    }
+
+    private void addCandidate(final Tab t, String rawUrl,
+                              boolean fromVideoElement,
+                              String referer) {
         String url = cleanCandidateUrl(rawUrl);
         if (url == null || !url.startsWith("http")) return;
         int type = Candidate.typeFor(url);
-        if (type == 0) return;
-        if (DownloadEngine.isSampleOrAd(url) || AdBlock.isAd(url)) return;
-        if (url.contains("/0/0/")) return;
-        if (t.candidates.containsKey(url)) return;
+        if (type == 0) {
+            // LinkGrab routing: segments derive their playlist,
+            // embeds get probed natively; neither is silently dropped.
+            if (SniffLogic.isSegmentUrl(url)) {
+                onSegmentSeen(t, url, referer);
+            } else if (SniffLogic.isEmbedUrl(url)) {
+                probeEmbedPage(t, url, referer != null ? referer : t.url);
+            }
+            return;
+        }
+        Candidate existing = t.candidates.get(url);
+        if (existing != null) {
+            existing.lastSeenMs = System.currentTimeMillis();
+            if (fromVideoElement && !existing.fromVideoElement) {
+                existing.fromVideoElement = true;
+                DownloadEngine.logCandidate("UPGRADE from video element "
+                        + url);
+                postChipRefresh(t);
+            }
+            return;
+        }
+        if (DownloadEngine.isSampleOrAd(url) || AdBlock.isAd(url)
+                || AdShield.isAd(url)) {
+            if (t.rejectedSeen.add(url)) {
+                DownloadEngine.logCandidate(
+                        "REJECT ad/sample at sniff " + url);
+            }
+            return;
+        }
+        if (SniffLogic.isInitSegment(url)) {
+            if (t.rejectedSeen.add(url)) {
+                DownloadEngine.logCandidate(
+                        "REJECT init segment at sniff " + url);
+            }
+            // An init segment still proves a DASH/HLS stream nearby.
+            onSegmentSeen(t, url, referer);
+            return;
+        }
         String cookie = null;
         try { cookie = CookieManager.getInstance().getCookie(url); }
         catch (Exception ignored) { }
-        t.candidates.put(url, new Candidate(url, type, t.url,
-                t.web.getSettings().getUserAgentString(), cookie));
-        if (t == tab()) updateVideoChip();
+        if (cookie == null && t.url != null && t.url.length() > 0) {
+            // LinkGrab: fall back to the page cookie for locked CDNs.
+            try { cookie = CookieManager.getInstance().getCookie(t.url); }
+            catch (Exception ignored) { }
+        }
+        String pageUrl = referer != null && referer.startsWith("http")
+                ? referer : t.url;
+        final Candidate candidate = new Candidate(url, type, pageUrl,
+                t.userAgent, cookie);
+        candidate.fromVideoElement = fromVideoElement;
+        candidate.lastSeenMs = System.currentTimeMillis();
+        t.candidates.put(url, candidate);
+        DownloadEngine.logCandidate("ACCEPT candidate type=" + type
+                + " score=" + candidate.score()
+                + " fromVideo=" + fromVideoElement + " " + url);
+        // Chip first, probe second: verification ranks the download
+        // choice in the background and never gates visibility.
+        postChipRefresh(t);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                DownloadEngine.probeCandidate(candidate);
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        rebindPlaying(t);
+                        if (t == tab()) updateVideoChip();
+                    }
+                });
+            }
+        }, "glide-validate").start();
+    }
+
+    /** rebindPlaying/updateVideoChip touch views: main thread only. */
+    private void postChipRefresh(final Tab t) {
+        handler.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    rebindPlaying(t);
+                    if (t == tab()) updateVideoChip();
+                } catch (Throwable e) {
+                    DownloadEngine.logCandidate("CHIP refresh failed: " + e);
+                }
+            }
+        });
+    }
+
+    // -------------------------------------- LinkGrab-depth sniff probes
+    // Ported from LinkGrab 1.3.88 (same author): segment-derived
+    // playlist probing, embed probing, player-API probing and the
+    // native page-source scan that runs beside WebView sniffing.
+    // GlideBrowser 1.2.1 had none of these, so a stream hiding in a
+    // cross-origin embed / MSE player / disguised playlist was never
+    // captured while the same link worked in LinkGrab.
+
+    /** Segment feeding the player: bind MSE playback + derive playlist. */
+    private void onSegmentSeen(final Tab t, final String segmentUrl,
+                               final String referer) {
+        t.lastSegmentUrl = segmentUrl;
+        t.lastSegmentMs = System.currentTimeMillis();
+        postChipRefresh(t);
+        if (DownloadEngine.isSampleOrAd(segmentUrl)
+                || AdShield.isAd(segmentUrl)) {
+            return; // ad segment: never derive an ad playlist
+        }
+        final String dirKey = SniffLogic.segmentDirKey(segmentUrl);
+        synchronized (t.probedSegmentDirs) {
+            if (!t.probedSegmentDirs.add(dirKey)) return;
+        }
+        DownloadEngine.logCandidate("DERIVE playlist probe near "
+                + SniffLogic.mediaLogLine("segment", segmentUrl));
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String ua = t.userAgent;
+                String cookie = null;
+                try {
+                    cookie = CookieManager.getInstance()
+                            .getCookie(segmentUrl);
+                } catch (Exception ignored) { }
+                String ref = referer != null && referer.startsWith("http")
+                        ? referer : t.url;
+                Map<String, String> headers =
+                        io.github.shivytyahoo.glidebrowser.core.HttpUtil
+                                .headers(ref, ua, cookie);
+                for (String candidateUrl
+                        : SniffLogic.derivedPlaylistUrls(segmentUrl)) {
+                    if (t.candidates.containsKey(candidateUrl)) return;
+                    try {
+                        String text = io.github.shivytyahoo.glidebrowser
+                                .core.HttpUtil.fetchText(candidateUrl,
+                                        headers);
+                        if (text.contains("#EXTM3U")
+                                || text.contains("#EXT-X-")) {
+                            DownloadEngine.logCandidate(
+                                    "DERIVE found playlist "
+                                            + candidateUrl);
+                            final String found = candidateUrl;
+                            handler.post(new Runnable() {
+                                @Override public void run() {
+                                    addCandidate(t, found, true, ref);
+                                }
+                            });
+                            return;
+                        }
+                    } catch (Exception ignored) { }
+                }
+                DownloadEngine.logCandidate(
+                        "DERIVE no playlist near " + dirKey);
+            }
+        }, "glide-derived").start();
+    }
+
+    /**
+     * Cross-origin embed iframe: JS cannot enter it, so probe it
+     * natively like LinkGrab — page source scan + player API — with
+     * the embed URL as referer for whatever stream comes out.
+     * Never navigates, never auto-clicks server buttons.
+     */
+    private void probeEmbedPage(final Tab t, final String embedUrl,
+                                final String referer) {
+        if (embedUrl == null || !embedUrl.startsWith("http")) return;
+        if (embedUrl.equals(t.url)) return;
+        if (DownloadEngine.isSampleOrAd(embedUrl)
+                || AdShield.isAd(embedUrl)) {
+            if (t.rejectedSeen.add(embedUrl)) {
+                DownloadEngine.logCandidate(
+                        "REJECT ad embed " + embedUrl);
+            }
+            return;
+        }
+        synchronized (t.probedEmbeds) {
+            if (!t.probedEmbeds.add(embedUrl)) return;
+            if (t.probedEmbeds.size() > 24) return;
+        }
+        DownloadEngine.logCandidate("EMBED probe "
+                + SniffLogic.mediaLogLine("embed", embedUrl));
+        probePlayerApi(t, embedUrl, referer);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String html = fetchPageSource(t, embedUrl, referer);
+                    PageSourceExtractor.Result result =
+                            PageSourceExtractor.extract(html, embedUrl);
+                    DownloadEngine.logCandidate("EMBED source "
+                            + SniffLogic.mediaLogLine("embed", embedUrl)
+                            + " media=" + result.mediaUrls.size()
+                            + " links=" + result.videoLinks.size());
+                    for (String mediaUrl : result.mediaUrls) {
+                        final String found = mediaUrl;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                addCandidate(t, found, false, embedUrl);
+                            }
+                        });
+                    }
+                    for (String mediaUrl
+                            : SniffLogic.extractMediaUrls(html)) {
+                        final String found = mediaUrl;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                addCandidate(t, found, false, embedUrl);
+                            }
+                        });
+                    }
+                    int probed = 0;
+                    for (String link : result.videoLinks) {
+                        if (probed++ >= 4) break;
+                        final String next = link;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                probeEmbedPage(t, next, embedUrl);
+                            }
+                        });
+                    }
+                } catch (Exception e) {
+                    DownloadEngine.logCandidate("EMBED source failed "
+                            + SniffLogic.mediaLogLine("embed", embedUrl)
+                            + " " + e.getMessage());
+                }
+            }
+        }, "glide-embed").start();
+    }
+
+    /**
+     * Player API probe (LinkGrab probePlayerApi): f4-family embeds
+     * expose GET /api/play/{id} -> {url, src}; ask directly with the
+     * page Origin the locked link requires.
+     */
+    private void probePlayerApi(final Tab t, final String pageUrl,
+                                final String referer) {
+        for (final String apiUrl : SniffLogic.apiPlayUrls(pageUrl)) {
+            synchronized (t.probedApis) {
+                if (!t.probedApis.add(apiUrl)) continue;
+            }
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        String ua = t.userAgent;
+                        String cookie = null;
+                        try {
+                            cookie = CookieManager.getInstance()
+                                    .getCookie(pageUrl);
+                        } catch (Exception ignored) { }
+                        Map<String, String> headers =
+                                io.github.shivytyahoo.glidebrowser.core
+                                        .HttpUtil.headers(pageUrl, ua,
+                                                cookie);
+                        String json = io.github.shivytyahoo.glidebrowser
+                                .core.HttpUtil.fetchText(apiUrl, headers);
+                        List<String> found =
+                                SniffLogic.extractMediaUrls(json);
+                        DownloadEngine.logCandidate("API probe "
+                                + SniffLogic.mediaLogLine("api", apiUrl)
+                                + " media=" + found.size());
+                        for (String mediaUrl : found) {
+                            final String url = io.github.shivytyahoo
+                                    .glidebrowser.core.HttpUtil
+                                    .resolve(pageUrl, mediaUrl);
+                            handler.post(new Runnable() {
+                                @Override public void run() {
+                                    addCandidate(t, url, true, pageUrl);
+                                }
+                            });
+                        }
+                        if (!found.isEmpty()) return;
+                    } catch (Exception e) {
+                        DownloadEngine.logCandidate("API probe failed "
+                                + SniffLogic.mediaLogLine("api", apiUrl)
+                                + " " + e.getMessage());
+                    }
+                }
+            }, "glide-api").start();
+        }
+    }
+
+    /** Fetch page HTML the LinkGrab way: desktop UA + cookies. */
+    private String fetchPageSource(Tab t, String url, String referer)
+            throws Exception {
+        Map<String, String> headers =
+                new java.util.LinkedHashMap<String, String>();
+        headers.put("User-Agent", DESKTOP_UA);
+        headers.put("Accept-Language", "en-US,en;q=0.9");
+        if (referer != null && referer.startsWith("http")) {
+            headers.put("Referer", referer);
+        }
+        try {
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (cookie != null && cookie.length() > 0) {
+                headers.put("Cookie", cookie);
+            }
+        } catch (Exception ignored) { }
+        return io.github.shivytyahoo.glidebrowser.core.HttpUtil
+                .fetchText(url, headers);
+    }
+
+    /**
+     * Native page-source scan beside WebView sniffing (LinkGrab
+     * runSiteExtractors): meta tags + embedded JSON media URLs +
+     * embed/video links, which then get probed natively.
+     */
+    private void pageSourceScan(final Tab t, final String url) {
+        if (url == null || !url.startsWith("http")) return;
+        synchronized (t.pageSourceDone) {
+            if (!t.pageSourceDone.add(url)) return;
+        }
+        probePlayerApi(t, url, null);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String html = fetchPageSource(t, url, null);
+                    PageSourceExtractor.Result result =
+                            PageSourceExtractor.extract(html, url);
+                    DownloadEngine.logCandidate("SOURCE scan "
+                            + SniffLogic.mediaLogLine("page", url)
+                            + " media=" + result.mediaUrls.size()
+                            + " links=" + result.videoLinks.size());
+                    for (String mediaUrl : result.mediaUrls) {
+                        final String found = mediaUrl;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                addCandidate(t, found, false, url);
+                            }
+                        });
+                    }
+                    for (String mediaUrl
+                            : SniffLogic.extractMediaUrls(html)) {
+                        final String found = mediaUrl;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                addCandidate(t, found, false, url);
+                            }
+                        });
+                    }
+                    int probed = 0;
+                    for (String link : result.videoLinks) {
+                        if (probed++ >= 6) break;
+                        final String next = link;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                probeEmbedPage(t, next, url);
+                            }
+                        });
+                    }
+                    for (String embed
+                            : SniffLogic.extractEmbedUrls(html)) {
+                        if (probed++ >= 8) break;
+                        final String next = embed;
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                probeEmbedPage(t, next, url);
+                            }
+                        });
+                    }
+                } catch (Exception e) {
+                    DownloadEngine.logCandidate("SOURCE scan failed "
+                            + SniffLogic.mediaLogLine("page", url)
+                            + " " + e.getMessage());
+                }
+            }
+        }, "glide-source").start();
+    }
+
+    /** Full rescan: JS sniff + page source + player API (chip/menu). */
+    private void rescanSniff(Tab t, String why) {
+        DownloadEngine.logCandidate("RESCAN " + why + " candidates="
+                + t.candidates.size() + " playing=" + t.videoPlaying
+                + " src=" + t.playingSrc);
+        t.web.evaluateJavascript(SNIFF_JS, null);
+        // Allow one fresh source/API pass per rescan.
+        synchronized (t.pageSourceDone) { t.pageSourceDone.remove(t.url); }
+        synchronized (t.probedApis) { t.probedApis.clear(); }
+        pageSourceScan(t, t.url);
     }
 
     private final class GlideClient extends WebViewClient {
@@ -1010,8 +2106,37 @@ public class MainActivity extends Activity {
         public boolean shouldOverrideUrlLoading(WebView view,
                                                 WebResourceRequest request) {
             String url = request.getUrl().toString();
-            if (url.startsWith("http://") || url.startsWith("https://")
-                    || url.startsWith("about:") || url.startsWith("data:")
+            if ((url.startsWith("http://") || url.startsWith("https://"))
+                    && Candidate.typeFor(url) != 0
+                    && !SniffLogic.isSegmentUrl(url)) {
+                // LinkGrab: main-frame navigation to a stream is a
+                // candidate, not a page load.
+                DownloadEngine.logCandidate(
+                        SniffLogic.mediaLogLine("nav-stream", url));
+                addCandidate(tab, url, true, tab.url);
+                if (tab == tab()) updateVideoChip();
+                return true;
+            }
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                // Video/player click hijack: main-frame navigation to
+                // an ad host / ad-creative / popunder target. Keep the
+                // user on the page; no new tab, no redirect away.
+                // Typed URLs use loadUrl and never reach here, and
+                // real links / server buttons are not ad hosts, so
+                // intentional navigation still works.
+                if (store.adBlock() && request.isForMainFrame()
+                        && isAdNavigation(url)) {
+                    tab.blocked++;
+                    DownloadEngine.logCandidate("BLOCKED redirect host="
+                            + hostOf(url) + " gesture="
+                            + request.hasGesture() + " redirect="
+                            + request.isRedirect() + " " + url);
+                    if (tab == tab()) updateVideoChip();
+                    return true;
+                }
+                return false;
+            }
+            if (url.startsWith("about:") || url.startsWith("data:")
                     || url.startsWith("blob:")) {
                 return false;
             }
@@ -1027,16 +2152,66 @@ public class MainActivity extends Activity {
         public WebResourceResponse shouldInterceptRequest(
                 WebView view, WebResourceRequest request) {
             String url = request.getUrl().toString();
-            if (store.adBlock() && AdBlock.isAd(url)
-                    && !url.equals(tab.url)) {
-                tab.blocked++;
-                return new WebResourceResponse("text/plain", "utf-8",
-                        new ByteArrayInputStream(new byte[0]));
+            // SNIFF FIRST, adblock second. GlideBrowser 1.2.1 ran the
+            // AdShield surrogate before sniffing, so a media request
+            // matching an ad pattern vanished unlogged and the real
+            // stream was never captured. LinkGrab logs/classifies
+            // every media-ish request from every frame (cross-origin
+            // embed subresources included) — ported here.
+            try {
+                Map<String, String> reqHeaders = request.getRequestHeaders();
+                String accept = reqHeaders == null ? null
+                        : reqHeaders.get("Accept");
+                String referer = reqHeaders == null ? null
+                        : reqHeaders.get("Referer");
+                final String kind = SniffLogic.mediaKind(url, accept);
+                if (kind != null) {
+                    final String sniffUrl = url;
+                    final String sniffReferer = referer;
+                    final boolean mainFrame = request.isForMainFrame();
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            String line = SniffLogic.mediaLogLine(
+                                    kind, sniffUrl);
+                            if (tab.mediaSeen.add(line)) {
+                                DownloadEngine.logCandidate(line
+                                        + (mainFrame ? " main" : " sub"));
+                            }
+                            if ("segment".equals(kind)) {
+                                onSegmentSeen(tab, sniffUrl,
+                                        sniffReferer);
+                            } else if ("embed".equals(kind)
+                                    && !mainFrame) {
+                                probeEmbedPage(tab, sniffUrl,
+                                        sniffReferer != null
+                                                ? sniffReferer : tab.url);
+                            } else if ("api".equals(kind)) {
+                                // Body is covered by JS hooks (same
+                                // origin) + native API probe; here we
+                                // only log that the player asked.
+                                if (tab.mediaSeen.add("api " + sniffUrl)) {
+                                    DownloadEngine.logCandidate(
+                                            "API seen " + line);
+                                }
+                            } else {
+                                addCandidate(tab, sniffUrl, false,
+                                        sniffReferer);
+                            }
+                        }
+                    });
+                }
+            } catch (Exception ignored) { }
+            if (store.adBlock()) {
+                // Anti-detect surrogate: plausible 200 + correct MIME
+                // instead of an obvious block/error. Runs after
+                // sniffing so nothing media-ish disappears unlogged;
+                // addCandidate already rejected ad-pattern streams.
+                WebResourceResponse surrogate = AdShield.shouldIntercept(request);
+                if (surrogate != null) {
+                    tab.blocked++;
+                    return surrogate;
+                }
             }
-            final String sniffUrl = url;
-            handler.post(new Runnable() {
-                @Override public void run() { addCandidate(tab, sniffUrl); }
-            });
             return null;
         }
 
@@ -1046,8 +2221,24 @@ public class MainActivity extends Activity {
                 if (!url.equals(tab.url)) {
                     tab.candidates.clear();
                     tab.blocked = 0;
+                    tab.playingSrc = "";
+                    tab.playingTitle = "";
+                    tab.playingDurationMs = -1;
+                    tab.videoPlaying = false;
+                    tab.lastSegmentUrl = "";
+                    tab.mediaSeen.clear();
+                    tab.probedSegmentDirs.clear();
+                    tab.probedEmbeds.clear();
+                    tab.probedApis.clear();
+                    tab.pageSourceDone.clear();
+                    tab.rejectedSeen.clear();
+                    tab.lastBindLog = "";
+                    tab.mseAppends = 0;
                 }
                 tab.url = url;
+            }
+            if (store.adBlock() && !HOME.equals(url)) {
+                view.evaluateJavascript(AdShield.injectJs(), null);
             }
             if (tab == tab()) {
                 pageProgress.setVisibility(View.VISIBLE);
@@ -1066,7 +2257,11 @@ public class MainActivity extends Activity {
             if (!tab.incognito && !HOME.equals(url)) {
                 store.addHistory(tab.title, url);
             }
+            if (store.adBlock() && !HOME.equals(url)) {
+                view.evaluateJavascript(AdShield.injectJs(), null);
+            }
             view.evaluateJavascript(SNIFF_JS, null);
+            if (!HOME.equals(url)) pageSourceScan(tab, url);
             if (tab == tab()) {
                 pageProgress.setVisibility(View.GONE);
                 reloadView.setText("↻");
@@ -1137,6 +2332,29 @@ public class MainActivity extends Activity {
                                       boolean isUserGesture, Message resultMsg) {
             WebView.HitTestResult hit = view.getHitTestResult();
             String url = hit != null ? hit.getExtra() : null;
+            if (store.adBlock()) {
+                // Only a real link the user tapped (hit-test URL,
+                // user gesture, not an ad target) opens a tab.
+                // Everything else — popunder with no gesture, ad
+                // target, or window.open from a video/player click
+                // handler (no hit URL; legit opens go through the
+                // page-JS bridge instead) — goes to a hidden ad sink
+                // so the script believes a window opened but nothing
+                // is shown and no ad page loads.
+                if (isUserGesture && url != null && url.startsWith("http")
+                        && !isAdNavigation(url)) {
+                    openTab(url, tab.incognito);
+                    return true;
+                }
+                tab.blocked++;
+                DownloadEngine.logCandidate("BLOCKED popup host="
+                        + hostOf(url == null ? "" : url)
+                        + " gesture=" + isUserGesture + " "
+                        + (url == null ? "(window.open)" : url));
+                if (tab == tab()) updateVideoChip();
+                sinkPopupWindow(resultMsg);
+                return true;
+            }
             if (url != null && url.startsWith("http")) {
                 openTab(url, tab.incognito);
                 return true;
@@ -1147,11 +2365,49 @@ public class MainActivity extends Activity {
             newTab.web = createWebView(newTab);
             tabs.add(newTab);
             showTab(tabs.size() - 1);
-            WebView.WebViewTransport t =
+            WebView.WebViewTransport transport =
                     (WebView.WebViewTransport) resultMsg.obj;
-            t.setWebView(newTab.web);
+            transport.setWebView(newTab.web);
             resultMsg.sendToTarget();
             return true;
+        }
+
+        /** Hidden sink for popunder windows: loads nothing, shows nothing. */
+        private void sinkPopupWindow(Message resultMsg) {
+            try {
+                final WebView sink = new WebView(MainActivity.this);
+                sink.getSettings().setJavaScriptEnabled(false);
+                sink.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(
+                            WebView view, WebResourceRequest request) {
+                        return true;
+                    }
+
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(
+                            WebView view, WebResourceRequest request) {
+                        return new WebResourceResponse("text/html", "utf-8",
+                                new java.io.ByteArrayInputStream(
+                                        new byte[0]));
+                    }
+                });
+                WebView.WebViewTransport transport =
+                        (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(sink);
+                resultMsg.sendToTarget();
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            sink.stopLoading();
+                            sink.destroy();
+                        } catch (Exception ignored) { }
+                    }
+                }, 3000);
+            } catch (Exception e) {
+                DownloadEngine.logCandidate("BLOCKED popup sink failed: "
+                        + e.getMessage());
+            }
         }
 
         @Override
@@ -1390,107 +2646,253 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ menu & panels
 
+    private LinearLayout card(int color) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(roundedStroke(color, 18, COLOR_SURFACE2));
+        c.setPadding(dp(16), dp(14), dp(16), dp(14));
+        return c;
+    }
+
+    private LinearLayout gridCell(String glyph, String label,
+                                  View.OnClickListener listener) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        cell.setBackground(roundedStroke(COLOR_SURFACE, 18, COLOR_SURFACE2));
+        cell.setPadding(dp(6), dp(14), dp(6), dp(12));
+        TextView icon = iconTile(glyph, 0xFF24404F, COLOR_TEAL);
+        cell.addView(icon, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        TextView name = text(label, 12, COLOR_TEXT, false);
+        name.setGravity(Gravity.CENTER);
+        name.setSingleLine(true);
+        cell.addView(name, matchWrap(8));
+        cell.setOnClickListener(listener);
+        return cell;
+    }
+
+    private LinearLayout gridRow(View... cells) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < cells.length; i++) {
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) p.leftMargin = dp(10);
+            row.addView(cells[i], p);
+        }
+        return row;
+    }
+
+    /** Bottom-sheet style menu: cards + icon grid, like modern browsers. */
     private void showMenu() {
         final Tab t = tab();
-        boolean bookmarked = t != null && store.isBookmarked(t.url);
-        final String[] items = {
-                "New tab",
-                "New incognito tab",
-                bookmarked ? "★ Remove bookmark" : "☆ Add bookmark",
-                "Bookmarks",
-                "History",
-                "Downloads",
-                "Find in page",
-                (t != null && t.desktop ? "✓ " : "") + "Desktop site",
-                "Share",
-                "IP Chakra VPN",
-                "Settings",
-                "About"};
-        new AlertDialog.Builder(this)
-                .setTitle("GlideBrowser")
-                .setItems(items, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
-                        switch (which) {
-                            case 0: openTab(HOME, false); break;
-                            case 1: openTab(HOME, true); break;
-                            case 2:
-                                if (t != null && !HOME.equals(t.url)) {
-                                    boolean added = store.toggleBookmark(t.title, t.url);
-                                    toast(added ? "Bookmark added" : "Bookmark removed");
-                                    refreshHomeBookmarks();
-                                } else {
-                                    toast("Open a page first");
-                                }
-                                break;
-                            case 3: showListPanel("Bookmarks", store.bookmarks(), 1); break;
-                            case 4: showListPanel("History", store.history(), 2); break;
-                            case 5: showListPanel("Downloads", store.downloads(), 3); break;
-                            case 6:
-                                findBar.setVisibility(View.VISIBLE);
-                                if (findBar.getChildCount() > 0) {
-                                    findBar.getChildAt(0).requestFocus();
-                                }
-                                break;
-                            case 7:
-                                if (t != null) {
-                                    t.desktop = !t.desktop;
-                                    applyUserAgent(t, t.web);
-                                    if (!HOME.equals(t.url)) t.web.reload();
-                                    toast(t.desktop ? "Desktop site on"
-                                            : "Desktop site off");
-                                }
-                                break;
-                            case 8:
-                                if (t != null && !HOME.equals(t.url)) {
-                                    Intent share = new Intent(Intent.ACTION_SEND);
-                                    share.setType("text/plain");
-                                    share.putExtra(Intent.EXTRA_TEXT, t.url);
-                                    share.putExtra(Intent.EXTRA_SUBJECT, t.title);
-                                    startActivity(Intent.createChooser(share, "Share"));
-                                } else {
-                                    toast("Open a page first");
-                                }
-                                break;
-                            case 9: showVpnPanel(); break;
-                            case 10: showSettings(); break;
-                            default: showAbout(); break;
+        panelHeader("GlideBrowser");
+        LinearLayout content = new LinearLayout(this);
+        panelScroll(content);
+
+        // VPN + Adblock cards side by side
+        LinearLayout vpnCard = card(COLOR_SURFACE);
+        vpnCard.addView(text("🛡  VPN", 16, COLOR_TEXT, true));
+        vpnCard.addView(statusChip(VpnController.isConnected()
+                ? "On — " + VpnController.protocolLabel(
+                        VpnController.activeProtocol())
+                : VpnController.isConnecting() ? "Connecting…" : "Off",
+                VpnController.isConnected()), matchWrap(8));
+        vpnCard.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showVpnPanel(); }
+        });
+        LinearLayout adCard = card(COLOR_SURFACE);
+        adCard.addView(text("🚫  Adblock", 16, COLOR_TEXT, true));
+        adCard.addView(statusChip(store.adBlock()
+                ? "On • " + (t == null ? 0 : t.blocked) + " blocked" : "Off",
+                store.adBlock()), matchWrap(8));
+        adCard.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                store.setAdBlock(!store.adBlock());
+                showMenu();
+            }
+        });
+        content.addView(gridRow(vpnCard, adCard), matchWrap(6));
+
+        // Manual download path: always present, lists every stream
+        // collected on this page with the playing one first.
+        LinearLayout downloadRow = new LinearLayout(this);
+        downloadRow.setOrientation(LinearLayout.HORIZONTAL);
+        downloadRow.setGravity(Gravity.CENTER_VERTICAL);
+        downloadRow.setBackground(roundedStroke(COLOR_SURFACE, 18,
+                COLOR_SURFACE2));
+        downloadRow.setPadding(dp(14), dp(12), dp(14), dp(12));
+        downloadRow.addView(iconTile("⬇", COLOR_ACCENT, COLOR_ACCENT_TEXT),
+                new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout downloadLabels = new LinearLayout(this);
+        downloadLabels.setOrientation(LinearLayout.VERTICAL);
+        downloadLabels.addView(text("Download video", 16, COLOR_TEXT, true));
+        int found = 0;
+        if (t != null) {
+            for (Candidate c : candidateSnapshot(t)) {
+                if (!c.hardRejected()) found++;
+            }
+        }
+        downloadLabels.addView(text(found > 0
+                ? found + " stream" + (found == 1 ? "" : "s")
+                        + " found on this page"
+                : "Play a video, then tap here",
+                13, COLOR_MUTED, false), matchWrap(2));
+        LinearLayout.LayoutParams downloadLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        downloadLp.leftMargin = dp(12);
+        downloadRow.addView(downloadLabels, downloadLp);
+        downloadRow.addView(text("›", 22, COLOR_MUTED, false));
+        downloadRow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showCandidateList(); }
+        });
+        content.addView(downloadRow, matchWrap(10));
+
+        LinearLayout blockedCard = card(COLOR_SURFACE);
+        blockedCard.addView(text(String.valueOf(t == null ? 0 : t.blocked),
+                22, COLOR_TEXT, true));
+        blockedCard.addView(text("Ads & trackers blocked in this tab",
+                13, COLOR_MUTED, false), matchWrap(2));
+        content.addView(blockedCard, matchWrap(10));
+
+        content.addView(gridRow(
+                gridCell("🗑", "Clear history", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        store.clearHistory();
+                        toast("History cleared");
+                        showMenu();
+                    }
+                }),
+                gridCell("◷", "History", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        showListPanel("History", store.history(), 2);
+                    }
+                }),
+                gridCell("★", "Bookmarks", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        showListPanel("Bookmarks", store.bookmarks(), 1);
+                    }
+                }),
+                gridCell("⚙", "Settings", new View.OnClickListener() {
+                    @Override public void onClick(View v) { showSettings(); }
+                })), matchWrap(12));
+
+        content.addView(gridRow(
+                gridCell("＋", "New tab", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        hidePanel(); openTab(HOME, false);
+                    }
+                }),
+                gridCell("🕶", "Private tab", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        hidePanel(); openTab(HOME, true);
+                    }
+                }),
+                gridCell("⬇", "Downloads", new View.OnClickListener() {
+                    @Override public void onClick(View v) { showDownloadsPanel(); }
+                }),
+                gridCell("☆", t != null && store.isBookmarked(t.url)
+                        ? "Bookmarked" : "Bookmark",
+                        new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (t != null && !HOME.equals(t.url)) {
+                            boolean added = store.toggleBookmark(t.title, t.url);
+                            toast(added ? "Bookmark added" : "Bookmark removed");
+                            refreshHomeBookmarks();
+                            showMenu();
+                        } else toast("Open a page first");
+                    }
+                })), matchWrap(10));
+
+        content.addView(gridRow(
+                gridCell("🔍", "Find in page", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        hidePanel();
+                        findBar.setVisibility(View.VISIBLE);
+                        if (findBar.getChildCount() > 0) {
+                            findBar.getChildAt(0).requestFocus();
                         }
                     }
-                })
-                .show();
+                }),
+                gridCell("🖥", t != null && t.desktop
+                        ? "Desktop ✓" : "Desktop site",
+                        new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (t != null) {
+                            t.desktop = !t.desktop;
+                            applyUserAgent(t, t.web);
+                            if (!HOME.equals(t.url)) t.web.reload();
+                            toast(t.desktop ? "Desktop site on"
+                                    : "Desktop site off");
+                            hidePanel();
+                        }
+                    }
+                }),
+                gridCell("↗", "Share", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (t != null && !HOME.equals(t.url)) {
+                            Intent share = new Intent(Intent.ACTION_SEND);
+                            share.setType("text/plain");
+                            share.putExtra(Intent.EXTRA_TEXT, t.url);
+                            share.putExtra(Intent.EXTRA_SUBJECT, t.title);
+                            startActivity(Intent.createChooser(share, "Share"));
+                        } else toast("Open a page first");
+                    }
+                }),
+                gridCell("⏻", "Exit", new View.OnClickListener() {
+                    @Override public void onClick(View v) { finish(); }
+                })), matchWrap(10));
     }
 
     private void showAbout() {
         Tab t = tab();
-        new AlertDialog.Builder(this)
-                .setTitle("GlideBrowser 1.0.0")
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("GlideBrowser 1.1.0")
                 .setMessage("A lightweight hand-written browser with built-in "
-                        + "ad blocking, IP Chakra VPN and one-tap video download "
-                        + "from any site.\n\n"
+                        + "ad blocking, IP Chakra VPN (WARP, OpenVPN "
+                        + "countries and stealth links) and exact "
+                        + "playing-video download from any site.\n\n"
                         + "Ads blocked in this tab: " + (t == null ? 0 : t.blocked)
                         + "\nDownloads save to Downloads/GlideBrowser.")
                 .setPositiveButton("OK", null)
-                .show();
+                .setNeutralButton("Copy diagnostics",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int w) {
+                                copyText(VpnController.diagnostics(
+                                        MainActivity.this)
+                                        + "\n--- video ---\n"
+                                        + DownloadEngine.diagnostics());
+                                toast("Diagnostics copied");
+                            }
+                        })
+                .create();
+        dialog.show();
+        styleDialog(dialog);
     }
 
     private LinearLayout panelHeader(String title) {
+        if (!"VPN servers".equals(title)) vpnPanelOpen = false;
         overlayPanel.removeAllViews();
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(8), dp(10), dp(16), dp(10));
-        TextView close = iconButton("✕");
+        TextView close = iconButton("‹");
+        close.setTextSize(28);
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { hidePanel(); }
         });
         header.addView(close);
-        header.addView(text(title, 20, COLOR_TEXT, true));
+        TextView titleView = text(title, 20, COLOR_TEXT, true);
+        titleView.setSingleLine(true);
+        header.addView(titleView);
         overlayPanel.addView(header);
         overlayPanel.setVisibility(View.VISIBLE);
         return overlayPanel;
     }
 
     private void hidePanel() {
+        vpnPanelOpen = false;
         overlayPanel.setVisibility(View.GONE);
         overlayPanel.removeAllViews();
     }
@@ -1512,10 +2914,16 @@ public class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         panelScroll(content);
         if (entries.isEmpty()) {
-            content.addView(text(kind == 1 ? "No bookmarks yet."
-                    : kind == 2 ? "No history yet."
-                    : "No downloads yet. Tap ⬇ Video on a page with video.",
-                    14, COLOR_MUTED, false), matchWrap(10));
+            content.addView(emptyState(
+                    kind == 1 ? "★" : kind == 2 ? "◷" : "⬇",
+                    kind == 1 ? "No bookmarks yet"
+                            : kind == 2 ? "No history yet"
+                            : "No downloads yet",
+                    kind == 3
+                            ? "Play a video and tap ⬇ Video — the exact "
+                                    + "playing stream downloads here."
+                            : "Pages you save will appear here."),
+                    matchWrap(10));
         }
         for (final Store.Entry e : entries) {
             LinearLayout row = new LinearLayout(this);
@@ -1575,22 +2983,45 @@ public class MainActivity extends Activity {
         panelHeader("Tabs (" + tabs.size() + ")");
         LinearLayout content = new LinearLayout(this);
         panelScroll(content);
+        boolean anyPrivate = false;
+        for (Tab t : tabs) if (t.incognito) anyPrivate = true;
+        addTabCards(content, false, "Normal");
+        if (anyPrivate) addTabCards(content, true, "Private");
+        content.addView(gridRow(
+                gridCell("＋", "New tab", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        hidePanel(); openTab(HOME, false);
+                    }
+                }),
+                gridCell("🕶", "New private tab", new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        hidePanel(); openTab(HOME, true);
+                    }
+                })), matchWrap(16));
+    }
+
+    private void addTabCards(LinearLayout content, boolean incognito,
+                             String heading) {
+        content.addView(sectionTitle(heading.toUpperCase()), matchWrap(14));
+        LinearLayout row = null;
+        int col = 0;
         for (int i = 0; i < tabs.size(); i++) {
             final int index = i;
             final Tab t = tabs.get(i);
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(rounded(index == currentTab
-                    ? COLOR_SURFACE2 : COLOR_SURFACE, 14));
-            row.setPadding(dp(14), dp(10), dp(8), dp(10));
-            LinearLayout labels = new LinearLayout(this);
-            labels.setOrientation(LinearLayout.VERTICAL);
-            labels.addView(text((t.incognito ? "🕶 " : "")
-                    + shorten(t.title, 44), 15, COLOR_TEXT, index == currentTab));
-            labels.addView(text(shorten(HOME.equals(t.url) ? "Home" : t.url, 54),
-                    12, COLOR_MUTED, false), matchWrap(2));
-            row.addView(labels, new LinearLayout.LayoutParams(
+            if (t.incognito != incognito) continue;
+            if (col % 2 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                content.addView(row, matchWrap(10));
+            }
+            LinearLayout cardView = card(index == currentTab
+                    ? COLOR_SURFACE2 : COLOR_SURFACE);
+            LinearLayout titleRow = new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView title = text(shorten(t.title, 26), 14, COLOR_TEXT,
+                    index == currentTab);
+            titleRow.addView(title, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             TextView close = iconButton("✕");
             close.setOnClickListener(new View.OnClickListener() {
@@ -1601,96 +3032,129 @@ public class MainActivity extends Activity {
                     }
                 }
             });
-            row.addView(close);
-            row.setOnClickListener(new View.OnClickListener() {
+            titleRow.addView(close);
+            cardView.addView(titleRow);
+            TextView preview = text(incognito ? "🕶" : "🌐", 30,
+                    COLOR_TEAL, false);
+            preview.setGravity(Gravity.CENTER);
+            preview.setBackground(rounded(0xFF173B4A, 14));
+            preview.setPadding(0, dp(22), 0, dp(22));
+            cardView.addView(preview, matchWrap(8));
+            cardView.addView(text(shorten(HOME.equals(t.url)
+                    ? "Start page" : t.url, 34), 11, COLOR_MUTED, false),
+                    matchWrap(8));
+            cardView.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    hidePanel();
-                    showTab(index);
+                    hidePanel(); showTab(index);
                 }
             });
-            content.addView(row, matchWrap(8));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (col % 2 == 1) p.leftMargin = dp(10);
+            row.addView(cardView, p);
+            col++;
         }
-        Button newTab = button("＋ New tab", true);
-        newTab.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                hidePanel();
-                openTab(HOME, false);
-            }
-        });
-        content.addView(newTab, matchWrap(16));
-        Button newIncognito = button("🕶 New incognito tab", false);
-        newIncognito.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                hidePanel();
-                openTab(HOME, true);
-            }
-        });
-        content.addView(newIncognito, matchWrap(8));
+    }
+
+    private View categoryRow(String glyph, String title, String subtitle,
+                             View.OnClickListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundedStroke(COLOR_SURFACE, 16, COLOR_SURFACE2));
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.addView(iconTile(glyph, 0xFF24404F, COLOR_TEAL),
+                new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(text(title, 16, COLOR_TEXT, false));
+        labels.addView(text(subtitle, 13, COLOR_MUTED, false), matchWrap(2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = dp(12);
+        row.addView(labels, lp);
+        row.addView(text("›", 22, COLOR_MUTED, false));
+        row.setOnClickListener(listener);
+        return row;
     }
 
     private void showSettings() {
         panelHeader("Settings");
         final LinearLayout content = new LinearLayout(this);
         panelScroll(content);
-
-        content.addView(settingRow("Search engine", ENGINES[store.searchEngine()],
-                new View.OnClickListener() {
+        content.addView(gridRow(
+                gridCell("🛡", "VPN", new View.OnClickListener() {
+                    @Override public void onClick(View v) { showVpnPanel(); }
+                }),
+                gridCell("🚫", "Adblock", new View.OnClickListener() {
+                    @Override public void onClick(View v) { showAdblockSettings(); }
+                }),
+                gridCell("⬇", "Downloads", new View.OnClickListener() {
+                    @Override public void onClick(View v) { showDownloadsPanel(); }
+                }),
+                gridCell("★", "Bookmarks", new View.OnClickListener() {
                     @Override public void onClick(View v) {
-                        new AlertDialog.Builder(MainActivity.this)
-                                .setTitle("Search engine")
-                                .setItems(ENGINES,
-                                        new DialogInterface.OnClickListener() {
-                                            @Override public void onClick(
-                                                    DialogInterface d, int w) {
-                                                store.setSearchEngine(w);
-                                                showSettings();
-                                            }
-                                        })
-                                .show();
+                        showListPanel("Bookmarks", store.bookmarks(), 1);
                     }
-                }), matchWrap(6));
+                })), matchWrap(6));
+        content.addView(categoryRow("🛡", "VPN",
+                VpnController.isConnected()
+                        ? "Connected — " + VpnController.selectionLabel(this)
+                        : "IP Chakra — WARP, OpenVPN countries, stealth",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showVpnPanel(); }
+                }), matchWrap(8));
+        content.addView(categoryRow("🚫", "Adblock",
+                store.adBlock() ? "On — ads and trackers blocked"
+                        : "Off",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showAdblockSettings(); }
+                }), matchWrap(2));
+        content.addView(categoryRow("🔒", "Privacy",
+                "Clear cookies, cache and browsing data",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showPrivacySettings(); }
+                }), matchWrap(2));
+        content.addView(categoryRow("⚙", "General",
+                "Search engine, desktop site and text size",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showGeneralSettings(); }
+                }), matchWrap(2));
+        content.addView(categoryRow("▶", "Player & downloads",
+                "Exact playing-video download, quality and diagnostics",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showDownloadsPanel(); }
+                }), matchWrap(2));
+        content.addView(categoryRow("ⓘ", "About GlideBrowser",
+                "Version, ads blocked and diagnostics",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { showAbout(); }
+                }), matchWrap(2));
+    }
+
+    private void showAdblockSettings() {
+        panelHeader("Adblock");
+        LinearLayout content = new LinearLayout(this);
+        panelScroll(content);
+        Tab t = tab();
+        content.addView(text(String.valueOf(t == null ? 0 : t.blocked),
+                30, COLOR_TEXT, true), matchWrap(10));
+        content.addView(text("Ads & trackers blocked in this tab",
+                13, COLOR_MUTED, false), matchWrap(2));
         content.addView(settingRow("Ad blocking",
                 store.adBlock() ? "On" : "Off",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         store.setAdBlock(!store.adBlock());
-                        showSettings();
+                        showAdblockSettings();
                     }
-                }), matchWrap(8));
-        content.addView(settingRow("Desktop site by default",
-                store.desktopDefault() ? "On" : "Off",
-                new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        store.setDesktopDefault(!store.desktopDefault());
-                        showSettings();
-                    }
-                }), matchWrap(8));
-        content.addView(settingRow("Text size", store.textZoom() + "%",
-                new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        final int[] sizes = {85, 100, 115, 130};
-                        String[] labels = {"85%", "100%", "115%", "130%"};
-                        new AlertDialog.Builder(MainActivity.this)
-                                .setTitle("Text size")
-                                .setItems(labels,
-                                        new DialogInterface.OnClickListener() {
-                                            @Override public void onClick(
-                                                    DialogInterface d, int w) {
-                                                store.setTextZoom(sizes[w]);
-                                                for (Tab t : tabs) {
-                                                    t.web.getSettings()
-                                                            .setTextZoom(sizes[w]);
-                                                }
-                                                showSettings();
-                                            }
-                                        })
-                                .show();
-                    }
-                }), matchWrap(8));
-        content.addView(settingRow("IP Chakra VPN", VpnController.statusText(this),
-                new View.OnClickListener() {
-                    @Override public void onClick(View v) { showVpnPanel(); }
-                }), matchWrap(8));
+                }), matchWrap(16));
+    }
+
+    private void showPrivacySettings() {
+        panelHeader("Privacy");
+        LinearLayout content = new LinearLayout(this);
+        panelScroll(content);
         content.addView(settingRow("Clear browsing data",
                 "History, cookies, cache",
                 new View.OnClickListener() {
@@ -1706,9 +3170,9 @@ public class MainActivity extends Activity {
                                                 CookieManager.getInstance()
                                                         .removeAllCookies(null);
                                                 WebStorage.getInstance().deleteAllData();
-                                                for (Tab t : tabs) {
-                                                    t.web.clearCache(true);
-                                                    t.web.clearHistory();
+                                                for (Tab tb : tabs) {
+                                                    tb.web.clearCache(true);
+                                                    tb.web.clearHistory();
                                                 }
                                                 toast("Browsing data cleared");
                                             }
@@ -1716,21 +3180,145 @@ public class MainActivity extends Activity {
                                 .setNegativeButton("Cancel", null)
                                 .show();
                     }
+                }), matchWrap(6));
+        content.addView(settingRow("Clear history only", "Keep cookies",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        store.clearHistory();
+                        toast("History cleared");
+                    }
                 }), matchWrap(8));
-        TextView note = text("Video downloads save to Downloads/GlideBrowser. "
-                + "Tap the orange ⬇ Video button on any page with a video.",
-                13, COLOR_MUTED, false);
-        content.addView(note, matchWrap(18));
+    }
+
+    private void showGeneralSettings() {
+        panelHeader("General");
+        LinearLayout content = new LinearLayout(this);
+        panelScroll(content);
+        content.addView(settingRow("Search engine", ENGINES[store.searchEngine()],
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Search engine")
+                                .setItems(ENGINES,
+                                        new DialogInterface.OnClickListener() {
+                                            @Override public void onClick(
+                                                    DialogInterface d, int w) {
+                                                store.setSearchEngine(w);
+                                                showGeneralSettings();
+                                            }
+                                        })
+                                .show();
+                    }
+                }), matchWrap(6));
+        content.addView(settingRow("Desktop site by default",
+                store.desktopDefault() ? "On" : "Off",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        store.setDesktopDefault(!store.desktopDefault());
+                        showGeneralSettings();
+                    }
+                }), matchWrap(8));
+        content.addView(settingRow("Text size", store.textZoom() + "%",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        final int[] sizes = {85, 100, 115, 130};
+                        String[] labels = {"85%", "100%", "115%", "130%"};
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Text size")
+                                .setItems(labels,
+                                        new DialogInterface.OnClickListener() {
+                                            @Override public void onClick(
+                                                    DialogInterface d, int w) {
+                                                store.setTextZoom(sizes[w]);
+                                                for (Tab tb : tabs) {
+                                                    tb.web.getSettings()
+                                                            .setTextZoom(sizes[w]);
+                                                }
+                                                showGeneralSettings();
+                                            }
+                                        })
+                                .show();
+                    }
+                }), matchWrap(8));
+    }
+
+    private void showDownloadsPanel() {
+        panelHeader("Downloads");
+        LinearLayout content = new LinearLayout(this);
+        panelScroll(content);
+        List<Store.Entry> entries = store.downloads();
+        LinearLayout folder = card(COLOR_SURFACE);
+        folder.addView(text("📁", 30, COLOR_TEAL, false));
+        folder.addView(text("Device downloads", 16, COLOR_TEXT, true),
+                matchWrap(6));
+        folder.addView(text(entries.size() + " items • Downloads/GlideBrowser",
+                13, COLOR_MUTED, false), matchWrap(2));
+        content.addView(folder, matchWrap(6));
+        if (entries.isEmpty()) {
+            content.addView(emptyState("⬇", "No downloads yet",
+                    "Play a video and tap the orange ⬇ Video button — "
+                            + "the exact playing stream is downloaded."),
+                    matchWrap(14));
+        }
+        LinearLayout row = null;
+        int col = 0;
+        for (final Store.Entry e : entries) {
+            if (col % 2 == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                content.addView(row, matchWrap(10));
+            }
+            LinearLayout cell = card(COLOR_SURFACE);
+            cell.addView(text("▶", 26, COLOR_TEAL, false));
+            cell.addView(text(shorten(e.title, 44), 13, COLOR_TEXT, false),
+                    matchWrap(6));
+            cell.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { toast(e.url); }
+            });
+            cell.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    store.removeDownload(e.url);
+                    showDownloadsPanel();
+                    return true;
+                }
+            });
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (col % 2 == 1) p.leftMargin = dp(10);
+            row.addView(cell, p);
+            col++;
+        }
+        Button diag = button("Copy video diagnostics", false);
+        diag.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                copyText(DownloadEngine.diagnostics());
+                toast("Diagnostics copied");
+            }
+        });
+        content.addView(diag, matchWrap(16));
     }
 
     private View settingRow(String title, String value,
                             View.OnClickListener listener) {
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setBackground(rounded(COLOR_SURFACE, 14));
-        row.setPadding(dp(14), dp(12), dp(14), dp(12));
-        row.addView(text(title, 15, COLOR_TEXT, false));
-        row.addView(text(value, 13, COLOR_TEAL, false), matchWrap(2));
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundedStroke(COLOR_SURFACE, 16, COLOR_SURFACE2));
+        row.setPadding(dp(16), dp(14), dp(14), dp(14));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(text(title, 15, COLOR_TEXT, false));
+        if (value.length() > 18) {
+            labels.addView(text(value, 12, COLOR_MUTED, false),
+                    matchWrap(2));
+        }
+        row.addView(labels, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (value.length() <= 18) {
+            row.addView(statusChip(value,
+                    "On".equals(value) || value.endsWith("%")));
+        }
+        row.addView(text("  ›", 20, COLOR_MUTED, false));
         row.setOnClickListener(listener);
         return row;
     }
@@ -1738,56 +3326,209 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ VPN panel
 
     private void showVpnPanel() {
-        panelHeader("IP Chakra VPN");
+        vpnPanelOpen = true;
+        panelHeader("VPN servers");
         LinearLayout content = new LinearLayout(this);
         panelScroll(content);
-        final TextView status = text(VpnController.statusText(this), 16,
-                COLOR_TEXT, true);
-        status.setGravity(Gravity.CENTER);
-        content.addView(status, matchWrap(14));
-        final TextView detail = text(VpnController.detailText(this), 13,
-                COLOR_MUTED, false);
-        detail.setGravity(Gravity.CENTER);
-        content.addView(detail, matchWrap(6));
+
+        // Status cards, screenshot style: VPN flag + exit IP, and the
+        // selected server/protocol with its state.
+        LinearLayout statusCard = card(COLOR_SURFACE);
+        LinearLayout statusTop = new LinearLayout(this);
+        statusTop.setOrientation(LinearLayout.HORIZONTAL);
+        statusTop.setGravity(Gravity.CENTER_VERTICAL);
+        statusTop.addView(iconTile("🛡",
+                VpnController.isConnected() ? COLOR_TEAL : 0xFF24404F,
+                VpnController.isConnected()
+                        ? COLOR_ACCENT_TEXT : COLOR_TEAL),
+                new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout statusLabels = new LinearLayout(this);
+        statusLabels.setOrientation(LinearLayout.VERTICAL);
+        String flag = VpnController.isConnected()
+                ? PoolClient.flagFor(VpnController.exitCountryCode()) : "";
+        statusLabels.addView(text("VPN" + (flag.length() > 0
+                ? "  " + flag : ""), 16, COLOR_TEXT, true));
+        statusLabels.addView(text(VpnController.isConnected()
+                ? VpnController.exitIp()
+                        + (VpnController.speedText().length() > 0
+                                ? " • " + VpnController.speedText() : "")
+                : VpnController.isConnecting()
+                        ? VpnController.stageText() : "Off",
+                14, VpnController.isConnected()
+                        ? COLOR_TEAL : COLOR_MUTED, false), matchWrap(2));
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        statusLp.leftMargin = dp(12);
+        statusTop.addView(statusLabels, statusLp);
+        statusCard.addView(statusTop);
+
+        LinearLayout serverCard = card(COLOR_SURFACE);
+        LinearLayout serverTop = new LinearLayout(this);
+        serverTop.setOrientation(LinearLayout.HORIZONTAL);
+        serverTop.setGravity(Gravity.CENTER_VERTICAL);
+        serverTop.addView(iconTile("🌐", 0xFF24404F, COLOR_TEAL),
+                new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout serverLabels = new LinearLayout(this);
+        serverLabels.setOrientation(LinearLayout.VERTICAL);
+        serverLabels.addView(text(VpnController.isConnected()
+                && VpnController.serverLabel().length() > 0
+                ? VpnController.serverLabel()
+                : VpnController.selectionLabel(this),
+                15, COLOR_TEXT, true));
+        serverLabels.addView(text(VpnController.isConnected()
+                ? VpnController.protocolLabel(
+                        VpnController.activeProtocol()) + " • Connected"
+                : VpnController.isConnecting()
+                        ? VpnController.stageText() : "Off",
+                13, COLOR_MUTED, false), matchWrap(2));
+        LinearLayout.LayoutParams serverLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        serverLp.leftMargin = dp(12);
+        serverTop.addView(serverLabels, serverLp);
+        serverCard.addView(serverTop);
+        content.addView(gridRow(statusCard, serverCard), matchWrap(6));
+
+        if (VpnController.lastError().length() > 0
+                && !VpnController.isConnected()) {
+            content.addView(text(VpnController.lastError(), 13,
+                    0xFFFF9A4D, false), matchWrap(10));
+        }
+
         final Button toggle = button(VpnController.isConnected()
-                ? "Disconnect" : "Connect", true);
-        toggle.setTextSize(18);
-        toggle.setPadding(dp(10), dp(16), dp(10), dp(16));
+                ? "Disconnect" : VpnController.isConnecting()
+                ? VpnController.stageText() : "Connect", true);
+        toggle.setTextSize(17);
+        toggle.setPadding(dp(10), dp(15), dp(10), dp(15));
         toggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (VpnController.isConnected() || VpnController.isConnecting()) {
+                if (VpnController.isConnected()
+                        || VpnController.isConnecting()) {
                     VpnController.disconnect(MainActivity.this);
+                    toast("VPN disconnected");
                     handler.postDelayed(new Runnable() {
-                        @Override public void run() { showVpnPanel(); }
-                    }, 600);
+                        @Override public void run() {
+                            if (vpnPanelOpen) showVpnPanel();
+                        }
+                    }, 700);
                 } else {
                     toggle.setText("Connecting…");
                     VpnController.connect(MainActivity.this,
-                            new VpnController.Callback() {
-                                @Override public void onResult(final boolean ok,
-                                                               final String message) {
-                                    handler.post(new Runnable() {
-                                        @Override public void run() {
-                                            toast(message);
-                                            showVpnPanel();
-                                        }
-                                    });
-                                }
-                            });
+                            vpnCallback());
                 }
             }
         });
-        content.addView(toggle, matchWrap(22));
-        content.addView(text("Mode: WARP (WireGuard) — system-wide, "
-                + "all apps go through the VPN. DNS uses an ad-blocking "
-                + "resolver while connected.", 13, COLOR_MUTED, false),
-                matchWrap(18));
-        Button alwaysOn = button("Always-on VPN / kill switch settings", false);
+        content.addView(toggle, matchWrap(14));
+
+        // Slow relay measured: one-tap escape to Fastest (WARP).
+        if (VpnController.isConnected()
+                && VpnController.speedMbps() >= 0
+                && VpnController.speedMbps() < 2.0
+                && !VpnController.PROTOCOL_WARP.equals(
+                        VpnController.activeProtocol())) {
+            content.addView(text("This server is slow ("
+                    + VpnController.speedText()
+                    + "). Fastest uses WARP and is usually far quicker.",
+                    13, 0xFFFF9A4D, false), matchWrap(10));
+            Button fastest = button("⚡  Switch to Fastest (WARP)", false);
+            fastest.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    VpnController.connectFastest(MainActivity.this,
+                            vpnCallback());
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (vpnPanelOpen) showVpnPanel();
+                        }
+                    }, 600);
+                }
+            });
+            content.addView(fastest, matchWrap(14));
+        }
+
+        // Live stage updates while connecting.
+        if (VpnController.isConnecting()) {
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (vpnPanelOpen && VpnController.isConnecting()) {
+                        showVpnPanel();
+                    }
+                }
+            }, 1000);
+        }
+
+        // Search countries
+        final EditText search = new EditText(this);
+        search.setHint("🔍  Search country");
+        search.setHintTextColor(COLOR_MUTED);
+        search.setTextColor(COLOR_TEXT);
+        search.setTextSize(15);
+        search.setSingleLine(true);
+        search.setText(vpnSearchQuery);
+        search.setBackground(roundedStroke(COLOR_SURFACE, 24,
+                COLOR_SURFACE2));
+        search.setPadding(dp(18), dp(12), dp(18), dp(12));
+        content.addView(search, matchWrap(16));
+
+        final LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        content.addView(listBox, matchWrap(4));
+        buildVpnList(listBox);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s,
+                                                    int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s,
+                                                int a, int b, int c) {
+                vpnSearchQuery = s.toString();
+                buildVpnList(listBox);
+            }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+
+        // Load/refresh the pool in the background; cached list (if
+        // any) is already on screen.
+        VpnController.loadPool(this, false, new Runnable() {
+            @Override public void run() {
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        if (vpnPanelOpen) buildVpnList(listBox);
+                    }
+                });
+            }
+        });
+
+        Button refresh = button("↻  Refresh server list", false);
+        refresh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toast("Refreshing servers…");
+                VpnController.loadPool(MainActivity.this, true,
+                        new Runnable() {
+                            @Override public void run() {
+                                handler.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (vpnPanelOpen) {
+                                            buildVpnList(listBox);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+            }
+        });
+        content.addView(refresh, matchWrap(18));
+
+        Button diag = button("Copy VPN diagnostics", false);
+        diag.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                copyText(VpnController.diagnostics(MainActivity.this));
+                toast("Diagnostics copied");
+            }
+        });
+        content.addView(diag, matchWrap(10));
+        Button alwaysOn = button("Always-on VPN / kill switch settings",
+                false);
         alwaysOn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
-                    startActivity(new Intent(
-                            "android.net.vpn.SETTINGS"));
+                    startActivity(new Intent("android.net.vpn.SETTINGS"));
                 } catch (Exception e) {
                     try {
                         startActivity(new Intent(
@@ -1798,10 +3539,277 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        content.addView(alwaysOn, matchWrap(14));
-        content.addView(text("For a kill switch, enable Always-on VPN and "
-                + "\"Block connections without VPN\" for GlideBrowser in "
-                + "Android VPN settings.", 13, COLOR_MUTED, false), matchWrap(10));
+        content.addView(alwaysOn, matchWrap(10));
+        content.addView(text("WARP (WireGuard), OpenVPN country servers "
+                + "and stealth links — all system-wide, every app goes "
+                + "through the VPN. Connected is shown only after the "
+                + "exit IP verifies. Country servers are free VPNGate "
+                + "relays run by volunteers; if one does not answer, "
+                + "the next server in that country is tried itself.",
+                12, COLOR_MUTED, false), matchWrap(14));
+    }
+
+    private VpnController.Callback vpnCallback() {
+        return new VpnController.Callback() {
+            @Override public void onResult(final boolean ok,
+                                           final String message) {
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        toast(message);
+                        if (vpnPanelOpen) showVpnPanel();
+                    }
+                });
+            }
+        };
+    }
+
+    private View vpnRow(String glyph, String title, String subtitle,
+                        boolean selected, View.OnClickListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundedStroke(
+                selected ? 0xFF173B36 : COLOR_SURFACE, 16,
+                selected ? 0xFF1F5C52 : COLOR_SURFACE2));
+        row.setPadding(dp(14), dp(11), dp(14), dp(11));
+        TextView flag = text(glyph, 22, COLOR_TEXT, false);
+        flag.setGravity(Gravity.CENTER);
+        row.addView(flag, new LinearLayout.LayoutParams(dp(44),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(text(title, 16, COLOR_TEXT, selected));
+        if (subtitle != null && subtitle.length() > 0) {
+            labels.addView(text(subtitle, 12, COLOR_MUTED, false),
+                    matchWrap(2));
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = dp(10);
+        row.addView(labels, lp);
+        if (selected) {
+            row.addView(text("✓", 20, COLOR_TEAL, true));
+        }
+        row.setOnClickListener(listener);
+        return row;
+    }
+
+    private void buildVpnList(final LinearLayout listBox) {
+        listBox.removeAllViews();
+        String query = vpnSearchQuery.trim().toLowerCase();
+        String kind = VpnController.selectionKind(this);
+        String selectedId = VpnController.selectionId(this);
+
+        if (query.length() == 0) {
+            listBox.addView(vpnRow("⚡", "Fastest server",
+                    "Lowest ping measured from this phone",
+                    false, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            toast("Measuring fastest server…");
+                            VpnController.connectFastest(
+                                    MainActivity.this, vpnCallback());
+                            showVpnPanel();
+                        }
+                    }), matchWrap(8));
+
+            listBox.addView(sectionTitle("WARP"), matchWrap(16));
+            for (final String[] server : VpnController.SERVERS) {
+                boolean selected = VpnController.PROTOCOL_WARP.equals(kind)
+                        && server[0].equals(selectedId);
+                listBox.addView(vpnRow("🌐",
+                        server[1].replace("🌐 ", ""),
+                        "WireGuard • " + server[2], selected,
+                        new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                VpnController.selectWarp(
+                                        MainActivity.this,
+                                        server[0], server[2]);
+                                toast("Connecting " + server[1] + "…");
+                                VpnController.connectWarp(
+                                        MainActivity.this, vpnCallback());
+                                showVpnPanel();
+                            }
+                        }), matchWrap(8));
+            }
+        }
+
+        listBox.addView(sectionTitle("OPENVPN COUNTRIES"), matchWrap(18));
+        PoolClient pool = VpnController.pool(this);
+        List<PoolClient.Country> countries = pool.countries();
+        if (countries.isEmpty()) {
+            if (VpnController.isPoolLoading()
+                    || pool.error.length() == 0) {
+                LinearLayout loading = new LinearLayout(this);
+                loading.setOrientation(LinearLayout.HORIZONTAL);
+                loading.setGravity(Gravity.CENTER_VERTICAL);
+                loading.setBackground(rounded(COLOR_SURFACE, 16));
+                loading.setPadding(dp(16), dp(16), dp(16), dp(16));
+                loading.addView(new ProgressBar(this));
+                TextView label = text("Loading country servers…",
+                        14, COLOR_MUTED, false);
+                LinearLayout.LayoutParams lp =
+                        new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.leftMargin = dp(14);
+                loading.addView(label, lp);
+                listBox.addView(loading, matchWrap(8));
+            } else {
+                listBox.addView(emptyState("🌐",
+                        "Server list unavailable", pool.error),
+                        matchWrap(8));
+            }
+        } else {
+            int shown = 0;
+            for (final PoolClient.Country country : countries) {
+                if (query.length() > 0
+                        && !country.name.toLowerCase().contains(query)
+                        && !country.code.toLowerCase().contains(query)) {
+                    continue;
+                }
+                shown++;
+                PoolClient.Server best = country.best();
+                StringBuilder sub = new StringBuilder();
+                sub.append(country.servers.size()).append(" servers");
+                if (best != null && best.pingMs > 2) {
+                    sub.append("  •  ").append(best.pingMs).append(" ms");
+                }
+                if (best != null && best.mbps > 0) {
+                    sub.append("  •  ").append(best.mbps).append(" Mbps");
+                }
+                boolean selected =
+                        VpnController.PROTOCOL_OPENVPN.equals(kind)
+                                && country.code.equalsIgnoreCase(selectedId);
+                listBox.addView(vpnRow(PoolClient.flagFor(country.code),
+                        country.name, sub.toString(), selected,
+                        new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                VpnController.selectCountry(
+                                        MainActivity.this, country.code,
+                                        country.name);
+                                toast("Connecting " + country.name + "…");
+                                VpnController.connectCountry(
+                                        MainActivity.this, country.code,
+                                        vpnCallback());
+                                showVpnPanel();
+                            }
+                        }), matchWrap(8));
+            }
+            if (shown == 0) {
+                listBox.addView(emptyState("🔍", "No country matches",
+                        "Try another search."), matchWrap(8));
+            }
+        }
+
+        if (query.length() == 0) {
+            listBox.addView(sectionTitle("STEALTH (XRAY)"), matchWrap(18));
+            List<String> links = VpnController.stealthLinks(this);
+            if (links.isEmpty()) {
+                listBox.addView(text("Import your own vless://, trojan://, "
+                        + "ss://, vmess:// or hysteria2:// link and it "
+                        + "connects through the built-in Xray core.",
+                        13, COLOR_MUTED, false), matchWrap(8));
+            }
+            for (int i = 0; i < links.size(); i++) {
+                final int index = i;
+                StealthLink.Info info = StealthLink.parse(links.get(i));
+                String title = info != null ? info.displayName()
+                        : "Stealth server " + (i + 1);
+                String subtitle = info != null
+                        ? info.tier + " • " + info.scheme + " • "
+                                + info.host + ":" + info.port
+                        : "Invalid link";
+                boolean selected = VpnController.PROTOCOL_XRAY.equals(kind)
+                        && String.valueOf(index).equals(selectedId);
+                LinearLayout rowWrap = new LinearLayout(this);
+                rowWrap.setOrientation(LinearLayout.HORIZONTAL);
+                rowWrap.setGravity(Gravity.CENTER_VERTICAL);
+                View row = vpnRow("🕶", title, subtitle, selected,
+                        new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                StealthLink.Info parsed = StealthLink.parse(
+                                        VpnController.stealthLinks(
+                                                MainActivity.this)
+                                                .get(index));
+                                VpnController.selectStealth(
+                                        MainActivity.this, index,
+                                        parsed != null
+                                                ? parsed.displayName()
+                                                : "Stealth server");
+                                toast("Connecting stealth server…");
+                                VpnController.connectStealth(
+                                        MainActivity.this, index,
+                                        vpnCallback());
+                                showVpnPanel();
+                            }
+                        });
+                rowWrap.addView(row, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                TextView delete = iconButton("✕");
+                delete.setTextColor(COLOR_MUTED);
+                delete.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Remove stealth server?")
+                                .setPositiveButton("Remove",
+                                        new DialogInterface.OnClickListener() {
+                                            @Override public void onClick(
+                                                    DialogInterface d,
+                                                    int w) {
+                                                VpnController
+                                                        .removeStealthLink(
+                                                                MainActivity.this,
+                                                                index);
+                                                showVpnPanel();
+                                            }
+                                        })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    }
+                });
+                rowWrap.addView(delete);
+                listBox.addView(rowWrap, matchWrap(8));
+            }
+            Button importLink = button("＋  Import stealth link", false);
+            importLink.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showImportStealthDialog();
+                }
+            });
+            listBox.addView(importLink, matchWrap(10));
+        }
+    }
+
+    private void showImportStealthDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("vless://…  trojan://…  ss://…  hysteria2://…");
+        input.setHintTextColor(COLOR_MUTED);
+        input.setTextColor(COLOR_TEXT);
+        input.setSingleLine(false);
+        input.setMinLines(2);
+        input.setPadding(dp(16), dp(12), dp(16), dp(12));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Import stealth link")
+                .setMessage("Paste a vless://, trojan://, ss://, "
+                        + "vmess:// or hysteria2:// link. It is saved "
+                        + "only on this phone.")
+                .setView(input)
+                .setPositiveButton("Save",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d,
+                                                            int w) {
+                                String error = VpnController.addStealthLink(
+                                        MainActivity.this,
+                                        input.getText().toString());
+                                toast(error != null ? error
+                                        : "Stealth server saved");
+                                if (error == null) showVpnPanel();
+                            }
+                        })
+                .setNegativeButton("Cancel", null)
+                .create();
+        dialog.show();
+        styleDialog(dialog);
     }
 
     // ------------------------------------------------------------ downloads
@@ -1831,6 +3839,16 @@ public class MainActivity extends Activity {
     }
 
     private void onVideoChip() {
+        try {
+            onVideoChipInner();
+        } catch (Throwable e) {
+            // A download tap must never crash the browser.
+            DownloadEngine.logCandidate("DOWNLOAD tap failed: " + e);
+            toast("Download could not start — try again");
+        }
+    }
+
+    private void onVideoChipInner() {
         final Tab t = tab();
         if (t == null) return;
         if (DownloadEngine.isRunning()) {
@@ -1864,27 +3882,230 @@ public class MainActivity extends Activity {
         }
         List<Candidate> sorted = sortedCandidates(t);
         if (sorted.isEmpty()) {
-            toast("No video found yet. Play the video once, then tap again.");
+            // Rescan the page once before giving up.
+            rescanSniff(t, "chip-empty");
+            toast("Looking for the playing video… play it, then tap again.");
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    List<Candidate> retry = sortedCandidates(t);
+                    if (!retry.isEmpty()) pickFastestThenQuality(t, retry);
+                    else showCandidateList();
+                }
+            }, 1500);
             return;
         }
         pickFastestThenQuality(t, sorted);
     }
 
+    /**
+     * Download candidates in choice order: the playing video's own
+     * stream first, then verified, then inconclusive probes.
+     * Hard-rejected (ad/sample/live) candidates never appear, so an
+     * ad is never downloaded while a real stream exists.
+     */
     private List<Candidate> sortedCandidates(Tab t) {
-        List<Candidate> sorted = new ArrayList<Candidate>(t.candidates.values());
+        rebindPlaying(t);
+        List<Candidate> sorted = new ArrayList<Candidate>();
+        for (Candidate c : candidateSnapshot(t)) {
+            if (!candidateExcluded(c)) sorted.add(c);
+        }
         Collections.sort(sorted, new Comparator<Candidate>() {
             @Override public int compare(Candidate a, Candidate b) {
-                return b.score() - a.score();
+                return Candidate.compareForDownload(a, b);
             }
         });
         return sorted;
     }
 
+    /** Manual "Download video" list: every collected stream. */
+    private void showCandidateList() {
+        final Tab t = tab();
+        panelHeader("Download video");
+        LinearLayout content = new LinearLayout(this);
+        panelScroll(content);
+        if (t == null || HOME.equals(t.url)) {
+            content.addView(emptyState("▶", "No video page open",
+                    "Open a page with a video, play it, and the streams "
+                            + "found will appear here."), matchWrap(10));
+            return;
+        }
+        if (YouTubeExtractor.videoId(t.url) != null) {
+            content.addView(text("YouTube video — qualities up to 8K "
+                    + "are read from YouTube directly.",
+                    14, COLOR_MUTED, false), matchWrap(6));
+            Button yt = button("⬇  Choose quality", true);
+            yt.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    hidePanel();
+                    onVideoChip();
+                }
+            });
+            content.addView(yt, matchWrap(14));
+            return;
+        }
+        if (t.playingTitle.length() > 0 || t.videoPlaying) {
+            LinearLayout nowPlaying = card(COLOR_SURFACE);
+            nowPlaying.addView(sectionTitle("NOW PLAYING"));
+            nowPlaying.addView(text(t.playingTitle.length() > 0
+                    ? t.playingTitle : t.title, 16, COLOR_TEXT, true),
+                    matchWrap(6));
+            String meta = (t.playingHeight > 0
+                    ? t.playingHeight + "p" : "")
+                    + (t.playingDurationMs > 0
+                            ? "  •  " + formatDuration(t.playingDurationMs)
+                            : "");
+            if (meta.trim().length() > 0) {
+                nowPlaying.addView(text(meta.trim(), 13, COLOR_TEAL, false),
+                        matchWrap(2));
+            }
+            content.addView(nowPlaying, matchWrap(6));
+        }
+        List<Candidate> sorted = sortedCandidates(t);
+        if (sorted.isEmpty()) {
+            content.addView(emptyState("⬇", "No streams found yet",
+                    "Play the video once — the exact playing stream "
+                            + "will be listed here."), matchWrap(12));
+            Button rescan = button("Scan page again", true);
+            rescan.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    rescanSniff(t, "menu-rescan");
+                    toast("Scanning…");
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() { showCandidateList(); }
+                    }, 1500);
+                }
+            });
+            content.addView(rescan, matchWrap(14));
+            return;
+        }
+        content.addView(sectionTitle("STREAMS ON THIS PAGE"), matchWrap(16));
+        final boolean hasBound = boundCandidate(t) != null;
+        for (final Candidate c : sorted) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(roundedStroke(
+                    c.boundToPlaying ? 0xFF173B36 : COLOR_SURFACE, 16,
+                    c.boundToPlaying ? 0xFF1F5C52 : COLOR_SURFACE2));
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            row.addView(iconTile(c.type == Candidate.TYPE_DIRECT
+                            ? "▶" : "≋",
+                    c.boundToPlaying ? COLOR_TEAL : 0xFF24404F,
+                    c.boundToPlaying ? COLOR_ACCENT_TEXT : COLOR_TEAL),
+                    new LinearLayout.LayoutParams(dp(44), dp(44)));
+            LinearLayout labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            String quality = c.height > 0 ? c.height + "p  •  " : "";
+            labels.addView(text(quality + c.label().replace("\n", "  •  "),
+                    14, COLOR_TEXT, c.boundToPlaying));
+            labels.addView(text((c.boundToPlaying
+                            ? "✓ Playing now  •  "
+                            : hasBound || t.videoPlaying
+                                    ? "Not the playing stream  •  " : "")
+                            + c.probeLabel()
+                            + (c.durationMs > 0
+                                    ? "  •  " + formatDuration(c.durationMs)
+                                    : "")
+                            + (c.sizeBytes > 0
+                                    ? "  •  " + DownloadEngine
+                                            .formatBytes(c.sizeBytes)
+                                    : ""),
+                    12, c.boundToPlaying ? COLOR_TEAL : COLOR_MUTED, false),
+                    matchWrap(2));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = dp(12);
+            row.addView(labels, lp);
+            row.addView(text("⬇", 18, COLOR_ACCENT, true));
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    DownloadEngine.logCandidate("MANUAL pick " + c.url
+                            + " bound=" + c.boundToPlaying
+                            + " probe=" + c.probeLabel());
+                    hidePanel();
+                    List<Candidate> single = new ArrayList<Candidate>();
+                    single.add(c);
+                    // Keep the rest as fallback if this one fails.
+                    for (Candidate other : sortedCandidates(t)) {
+                        if (other != c) single.add(other);
+                    }
+                    showQualityPicker(t, single, null, -1, true, 0);
+                }
+            });
+            content.addView(row, matchWrap(8));
+        }
+        content.addView(text("The playing video's stream is listed first "
+                + "and is what the ⬇ Video button downloads. "
+                + "Unverified streams stay available when a probe is "
+                + "blocked (403/timeout) — they are ranked below "
+                + "verified ones, never hidden.",
+                12, COLOR_MUTED, false), matchWrap(14));
+    }
+
+    private static String formatDuration(long ms) {
+        long totalSec = ms / 1000;
+        long h = totalSec / 3600;
+        long m = (totalSec % 3600) / 60;
+        long sec = totalSec % 60;
+        return h > 0
+                ? String.format("%d:%02d:%02d", h, m, sec)
+                : String.format("%d:%02d", m, sec);
+    }
+
+    /**
+     * A video is playing but its exact stream is not bound yet and
+     * resolution is still in flight (probes pending, or the playing
+     * src has not been sniffed as a candidate). An unbound candidate
+     * must never auto-start in this state.
+     */
+    private boolean resolvingPlaying(Tab t) {
+        if (boundCandidate(t) != null) return false;
+        if (!t.videoPlaying && !t.playingSrc.startsWith("http")) {
+            return false;
+        }
+        if (t.playingSrc.startsWith("http")) {
+            boolean seen = false;
+            for (Candidate c : candidateSnapshot(t)) {
+                if (sameStream(c.url, t.playingSrc)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) return true;
+        }
+        for (Candidate c : candidateSnapshot(t)) {
+            if (!candidateExcluded(c)
+                    && c.probeState == Candidate.PROBE_UNKNOWN) {
+                return true;
+            }
+        }
+        return System.currentTimeMillis() - t.lastSegmentMs < 20000
+                && t.lastSegmentUrl.length() > 0;
+    }
+
     private void pickFastestThenQuality(final Tab t, final List<Candidate> sorted) {
+        // The exact playing stream is the download target; server
+        // speed racing only applies when nothing is bound.
+        Candidate bound = boundCandidate(t);
+        if (bound != null) {
+            DownloadEngine.logCandidate("DOWNLOAD bound playing stream "
+                    + bound.url + " (" + bound.bindNote + ") title="
+                    + t.playingTitle);
+            showQualityPicker(t, sorted, null, -1);
+            return;
+        }
+        if (resolvingPlaying(t)) {
+            // Playing stream still resolving: the quality picker
+            // waits for binding instead of racing unbound servers.
+            showQualityPicker(t, sorted, null, -1);
+            return;
+        }
         final List<Candidate> hls = new ArrayList<Candidate>();
         Set<String> hosts = new HashSet<String>();
         for (Candidate c : sorted) {
-            if (c.type == Candidate.TYPE_HLS) {
+            if (c.type == Candidate.TYPE_HLS
+                    && c.probeState != Candidate.PROBE_UNKNOWN
+                    && !candidateExcluded(c)) {
                 try {
                     String host = new java.net.URL(c.url).getHost();
                     if (hosts.add(host)) hls.add(c);
@@ -1920,7 +4141,106 @@ public class MainActivity extends Activity {
 
     private void showQualityPicker(final Tab t, final List<Candidate> sorted,
                                    final Candidate fastest, final long speed) {
-        final Candidate top = fastest != null ? fastest : sorted.get(0);
+        showQualityPicker(t, sorted, fastest, speed, false, 0);
+    }
+
+    private void showQualityPicker(final Tab t,
+                                   final List<Candidate> sortedIn,
+                                   final Candidate fastest, final long speed,
+                                   final boolean explicitTop,
+                                   final int waitCount) {
+        // Final selection gate: excluded candidates (ad-pattern,
+        // proven short/tiny, probe-rejected) can never be chosen,
+        // the bound playing stream outranks everything, and the
+        // default is the highest verified stream.
+        if (t == null) return;
+        rebindPlaying(t);
+        final List<Candidate> sorted = new ArrayList<Candidate>();
+        if (sortedIn != null) for (Candidate c : sortedIn) {
+            if (!candidateExcluded(c)) sorted.add(c);
+        }
+        if (!explicitTop) {
+            Collections.sort(sorted, new Comparator<Candidate>() {
+                @Override public int compare(Candidate a, Candidate b) {
+                    return Candidate.compareForDownload(a, b);
+                }
+            });
+        }
+        if (sorted.isEmpty()) {
+            DownloadEngine.logCandidate(
+                    "REJECT no downloadable candidate (all excluded)");
+            toast("No downloadable video stream found — "
+                    + "the streams on this page look like ads");
+            return;
+        }
+        final Candidate bound = boundCandidate(t);
+        final Candidate top = explicitTop ? sorted.get(0)
+                : bound != null ? bound
+                : fastest != null && sorted.contains(fastest)
+                        && !candidateExcluded(fastest) ? fastest
+                : sorted.get(0);
+        if (!explicitTop && bound == null && resolvingPlaying(t)) {
+            if (waitCount < 2) {
+                DownloadEngine.logCandidate("DOWNLOAD waiting for "
+                        + "playing stream to resolve (not auto-starting "
+                        + "unbound " + top.url + ")");
+                toast("Finding the playing video stream…");
+                t.web.evaluateJavascript(SNIFF_JS, null);
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        showQualityPicker(t, sortedCandidates(t), null, -1,
+                                false, waitCount + 1);
+                    }
+                }, 1200);
+                return;
+            }
+            DownloadEngine.logCandidate("DOWNLOAD playing stream "
+                    + "unresolved — manual labeled choice, no auto-start");
+            toast("Could not confirm the playing stream — "
+                    + "pick it from the list");
+            showCandidateList();
+            return;
+        }
+        if (top.probeState == Candidate.PROBE_UNKNOWN) {
+            // Probe before download selection completes, so the
+            // ACCEPT/REJECT reason is logged before any DOWNLOAD
+            // start and a proven short/tiny/ad stream is removed
+            // from contention instead of starting then rejecting.
+            DownloadEngine.logCandidate("DOWNLOAD held for probe "
+                    + top.url + " bound=" + top.boundToPlaying);
+            toast("Checking video…");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    DownloadEngine.probeCandidate(top);
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            rebindPlaying(t);
+                            if (candidateExcluded(top)) {
+                                List<Candidate> rest =
+                                        new ArrayList<Candidate>(sorted);
+                                rest.remove(top);
+                                if (!rest.isEmpty()) {
+                                    toast("That stream was an ad/short "
+                                            + "clip — trying the next one…");
+                                    showQualityPicker(t, rest, null, -1,
+                                            explicitTop, waitCount);
+                                } else {
+                                    toast("That stream was an ad/short "
+                                            + "clip — no other stream found");
+                                    showCandidateList();
+                                }
+                                return;
+                            }
+                            showQualityPicker(t,
+                                    explicitTop ? sorted
+                                            : sortedCandidates(t),
+                                    null, -1, explicitTop, waitCount);
+                        }
+                    });
+                }
+            }, "glide-probe-first").start();
+            return;
+        }
         if (top.type == Candidate.TYPE_HLS) {
             new Thread(new Runnable() {
                 @Override public void run() {
@@ -1966,11 +4286,23 @@ public class MainActivity extends Activity {
                                 }
                             }
                         });
-                    } catch (Exception e) {
+                    } catch (final Exception e) {
                         handler.post(new Runnable() {
                             @Override public void run() {
-                                toast("Could not read that stream. "
-                                        + "Play the video and try again.");
+                                DownloadEngine.logCandidate(
+                                        "QUALITY probe failed " + top.url
+                                        + ": " + e.getMessage());
+                                List<Candidate> rest =
+                                        new ArrayList<Candidate>(sorted);
+                                rest.remove(top);
+                                if (!rest.isEmpty()) {
+                                    toast("That stream did not answer — "
+                                            + "trying the next one…");
+                                    showQualityPicker(t, rest, null, -1);
+                                } else {
+                                    toast("Could not read that stream. "
+                                            + "Play the video and try again.");
+                                }
                             }
                         });
                     }
@@ -2002,21 +4334,28 @@ public class MainActivity extends Activity {
                                                 new DialogInterface.OnClickListener() {
                                                     @Override public void onClick(
                                                             DialogInterface d, int w) {
-                                                        DownloadEngine.startDash(
-                                                                MainActivity.this, top,
-                                                                videos.get(w).id,
-                                                                t.title,
-                                                                downloadListener());
-                                                        showDownloadBar();
+                                                        startEngineDownload(t,
+                                                                top, null, null,
+                                                                videos.get(w).id);
                                                     }
                                                 })
                                         .show();
                             }
                         });
-                    } catch (Exception e) {
+                    } catch (final Exception e) {
                         handler.post(new Runnable() {
                             @Override public void run() {
-                                toast("Could not read that stream");
+                                DownloadEngine.logCandidate(
+                                        "QUALITY dash probe failed " + top.url
+                                        + ": " + e.getMessage());
+                                List<Candidate> rest =
+                                        new ArrayList<Candidate>(sorted);
+                                rest.remove(top);
+                                if (!rest.isEmpty()) {
+                                    showQualityPicker(t, rest, null, -1);
+                                } else {
+                                    toast("Could not read that stream");
+                                }
                             }
                         });
                     }
@@ -2024,10 +4363,14 @@ public class MainActivity extends Activity {
             }, "glide-dash").start();
             return;
         }
-        // Direct files: offer each as a quality choice by measured height.
+        // Direct files: offer each as a quality choice by measured
+        // height. When the playing stream is bound, it is the only
+        // choice — an unbound file is never offered as its quality.
         final List<Candidate> directs = new ArrayList<Candidate>();
         for (Candidate c : sorted) {
-            if (c.type == Candidate.TYPE_DIRECT) directs.add(c);
+            if (c.type != Candidate.TYPE_DIRECT) continue;
+            if (bound != null && !explicitTop && c != bound) continue;
+            directs.add(c);
         }
         if (directs.size() <= 1) {
             startEngineDownload(t, top, null, null);
@@ -2040,16 +4383,37 @@ public class MainActivity extends Activity {
                 final List<Candidate> usable = new ArrayList<Candidate>();
                 Set<Integer> seenHeights = new HashSet<Integer>();
                 for (Candidate c : directs) {
-                    int height = probeHeight(c);
-                    if (height > 0 && !seenHeights.add(height)) continue;
+                    // Every direct choice passes its duration/size
+                    // probe before it can be picked or started.
+                    if (c.needsProbeBeforeDownload()) {
+                        DownloadEngine.probeCandidate(c);
+                    }
+                    if (candidateExcluded(c)) continue;
+                    int height = c.height > 0 ? c.height : probeHeight(c);
+                    if (height > 0 && !seenHeights.add(height)
+                            && !c.boundToPlaying) continue;
                     usable.add(c);
-                    labels.add(height > 0 ? height + "p"
-                            : "Video " + (usable.size()));
+                    labels.add((c.boundToPlaying ? "✓ Playing now  " : "")
+                            + (height > 0 ? height + "p"
+                                    : "Video " + usable.size())
+                            + (c.durationMs > 0
+                                    ? "  •  " + formatDuration(c.durationMs)
+                                    : "")
+                            + (c.probeState == Candidate.PROBE_VERIFIED
+                                    ? "" : "  (unverified)"));
                 }
                 handler.post(new Runnable() {
                     @Override public void run() {
                         if (usable.isEmpty()) {
-                            startEngineDownload(t, top, null, null);
+                            DownloadEngine.logCandidate("REJECT all "
+                                    + "direct choices excluded after probe");
+                            toast("No downloadable video stream found — "
+                                    + "the streams on this page look like ads");
+                            showCandidateList();
+                            return;
+                        }
+                        if (usable.size() == 1) {
+                            startEngineDownload(t, usable.get(0), null, null);
                             return;
                         }
                         new AlertDialog.Builder(MainActivity.this)
@@ -2141,14 +4505,67 @@ public class MainActivity extends Activity {
     private void startEngineDownload(Tab t, Candidate candidate,
                                      HlsPlaylist.Variant variant,
                                      HlsPlaylist.AudioRendition audio) {
-        String title = t.title == null || t.title.length() == 0
+        startEngineDownload(t, candidate, variant, audio, null);
+    }
+
+    /**
+     * The only place a stream download starts, and only for the
+     * final chosen candidate after its ACCEPT/REJECT probe log.
+     * Excluded candidates (ad-pattern, proven short/tiny,
+     * probe-rejected) are blocked here even if a stale list or
+     * dialog still references them; a direct file that has not
+     * probed yet is held until its probe finishes.
+     */
+    private void startEngineDownload(final Tab t,
+                                     final Candidate candidate,
+                                     final HlsPlaylist.Variant variant,
+                                     final HlsPlaylist.AudioRendition audio,
+                                     final String dashRepresentationId) {
+        if (t == null || candidate == null || candidate.url == null) {
+            DownloadEngine.logCandidate(
+                    "REJECT download blocked: empty candidate");
+            toast("No downloadable video stream found");
+            return;
+        }
+        if (candidateExcluded(candidate)) {
+            DownloadEngine.logCandidate("REJECT download blocked "
+                    + candidate.url + " bound=" + candidate.boundToPlaying
+                    + " probe=" + candidate.probeLabel());
+            toast("That stream is an ad/short clip — not downloading it");
+            showCandidateList();
+            return;
+        }
+        if (candidate.needsProbeBeforeDownload()) {
+            DownloadEngine.logCandidate("DOWNLOAD held for probe "
+                    + candidate.url);
+            toast("Checking video…");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    DownloadEngine.probeCandidate(candidate);
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            startEngineDownload(t, candidate, variant,
+                                    audio, dashRepresentationId);
+                        }
+                    });
+                }
+            }, "glide-probe-first").start();
+            return;
+        }
+        String title = t.playingTitle != null
+                && t.playingTitle.length() > 0 ? t.playingTitle
+                : t.title == null || t.title.length() == 0
                 ? "GlideBrowser video" : t.title;
+        DownloadEngine.logCandidate("DOWNLOAD start " + candidate.url
+                + " bound=" + candidate.boundToPlaying
+                + " probe=" + candidate.probeLabel()
+                + " title=" + title);
         if (candidate.type == Candidate.TYPE_HLS) {
             DownloadEngine.startHls(this, candidate, variant, audio, title,
                     downloadListener());
         } else if (candidate.type == Candidate.TYPE_DASH) {
-            DownloadEngine.startDash(this, candidate, null, title,
-                    downloadListener());
+            DownloadEngine.startDash(this, candidate,
+                    dashRepresentationId, title, downloadListener());
         } else {
             DownloadEngine.startDirect(this, candidate, title, downloadListener());
         }
@@ -2212,6 +4629,61 @@ public class MainActivity extends Activity {
         if (DownloadEngine.isPaused()) {
             downloadText.setText("Paused — tap Resume to continue");
         }
+    }
+
+    /**
+     * Persist any uncaught crash (with stack trace) to a diagnostics
+     * file, so the next launch can show/copy exactly what died
+     * instead of "keeps stopping" with no evidence.
+     */
+    private static boolean crashGuardInstalled;
+    private void installCrashGuard() {
+        if (crashGuardInstalled) return;
+        crashGuardInstalled = true;
+        final Thread.UncaughtExceptionHandler previous =
+                Thread.getDefaultUncaughtExceptionHandler();
+        final java.io.File crashFile =
+                new java.io.File(getFilesDir(), "crash-diagnostics.txt");
+        Thread.setDefaultUncaughtExceptionHandler(
+                new Thread.UncaughtExceptionHandler() {
+                    @Override public void uncaughtException(
+                            Thread thread, Throwable e) {
+                        try {
+                            java.io.StringWriter sw =
+                                    new java.io.StringWriter();
+                            e.printStackTrace(
+                                    new java.io.PrintWriter(sw));
+                            java.io.FileWriter fw =
+                                    new java.io.FileWriter(crashFile, true);
+                            fw.write("CRASH " + new java.util.Date()
+                                    + " thread=" + thread.getName()
+                                    + "\n" + sw + "\n--- diagnostics ---\n"
+                                    + DownloadEngine.diagnostics()
+                                    + "\n====\n");
+                            fw.close();
+                        } catch (Throwable ignored) { }
+                        if (previous != null) {
+                            previous.uncaughtException(thread, e);
+                        }
+                    }
+                });
+        // Surface a previous crash once, copyable via diagnostics.
+        try {
+            if (crashFile.exists() && crashFile.length() > 0) {
+                byte[] buf = new byte[(int) Math.min(
+                        crashFile.length(), 60000)];
+                java.io.FileInputStream in =
+                        new java.io.FileInputStream(crashFile);
+                int n = in.read(buf);
+                in.close();
+                if (n > 0) {
+                    DownloadEngine.logCandidate("PREVIOUS CRASH:\n"
+                            + new String(buf, 0, n, "UTF-8"));
+                }
+                toast("GlideBrowser crashed last time — "
+                        + "details in Copy video diagnostics");
+            }
+        } catch (Throwable ignored) { }
     }
 
     private void createNotificationChannel() {

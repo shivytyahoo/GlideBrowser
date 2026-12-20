@@ -4,3 +4,4 @@ build/
 keystore/
 libs/*.jar
 jniLibs/
+libs/openvpn-res/

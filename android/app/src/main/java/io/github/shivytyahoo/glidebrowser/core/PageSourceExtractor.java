@@ -56,9 +56,77 @@ public final class PageSourceExtractor {
                 "bkcdn.net", "y6vss1aa", "tsyndicate", "realsrv", "chnsrv",
                 "litevideo/freepv", "dmm.co.jp", "tencc3001", "growcdnssedge",
                 "sacdnssedge", "fhcdnmedia",
-                "orbsrv", "magsrv", "adplsr", "dtscout", "mrktmtrcs"};
+                "orbsrv", "magsrv", "adplsr", "dtscout", "mrktmtrcs",
+                "adserver", "adservice", "adsystem", "adnxs", "adform",
+                "smartadserver", "serving-sys", "flashtalking", "sizmek",
+                "ad-delivery", "adclick", "clickserve", "yieldmo",
+                "teads", "outbrain", "taboola", "mgid", "revcontent",
+                "/vast/", "vast.xml", "preroll", "pre-roll", "midroll",
+                "instream", "ima3", "adunit", "ad_slot", "adslot",
+                "livecam", "live-cam", "chattb", "stripchat", "bongacams",
+                "chaturbate", "cam4", "myfreecams", "camsoda",
+                "heat-preview", "thumb-ah", "fhcdn", "doppiocdn",
+                "sacdn", "growcdn", "tsyndicate", "exoclick",
+                "_ad.", "-ad.", "/ad-", "banner",
+                "promo", "sponsor", "affiliate", "popunder", "popup",
+                // Ad-creative CDNs / instream ad tags: a creative MP4
+                // (e.g. htl-cdn.adtng.com/.../creatives/..._video.mp4)
+                // is an ad, never the playing video.
+                "adtng", "twinrdengine", "/creatives/", "/creative/", "adcreative",
+                "/ad-creative", "creativecdn", "creative-cdn",
+                "adcdn", "ads-cdn", "ad-cdn", "adsrvr", "adform",
+                "innovid", "spotxchange", "springserve", "aniview",
+                "vidazoo", "connatix", "gumgum", "primis", "venatus",
+                "setupad", "adpushup", "ezoic", "monumetric",
+                "mediavine", "sovrn", "lijit", "triplelift", "kargo",
+                "seedtag", "smaato", "sonobi", "stickyadstv",
+                "tremorhub", "xandr", "bidswitch", "contextweb",
+                "emxdgt", "freewheel", "fwmrm", "improvedigital",
+                "liveintent", "nativo", "ogury", "quantcast",
+                "sharethrough", "casalemedia", "openx", "pubmatic",
+                "rubiconproject", "amazon-adsystem", "criteo",
+                "postroll", "adbreak", "ad_break", "/adtag",
+                "vasttag", "vpaid", "vmap", "/instream",
+                "ad_video", "video_ad", "ads_video"};
         for (String ad : ads) {
             if (u.contains(ad)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Narrow, unambiguous ad-creative / popunder / instream-ad URL
+     * check. Safe for main-frame navigation and popup decisions,
+     * unlike the broad sniffing filter above.
+     */
+    public static boolean isAdCreativeUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        String u = url.toLowerCase();
+        String[] patterns = {"adtng", "twinrdengine", "/creatives/", "/creative/",
+                "adcreative", "/ad-creative", "creativecdn",
+                "creative-cdn", "adcdn", "ads-cdn", "ad-cdn",
+                "/vast/", "vast.xml", "vasttag", "preroll", "pre-roll",
+                "midroll", "postroll", "/instream", "adbreak",
+                "popunder", "onclickads", "monetag",
+                "highperformanceformat", "profitablecpmgate",
+                "effectivecpmnetwork", "adsterra", "hilltopads",
+                "clickadu", "propellerads", "juicyads", "popads",
+                "popcash", "exoclick", "tsyndicate", "realsrv",
+                "magsrv", "orbsrv", "chnsrv", "adplsr", "dtscout",
+                "doubleclick", "googlesyndication", "googleadservices",
+                "adnxs", "criteo", "taboola", "outbrain", "mgid",
+                "revcontent", "smartadserver", "serving-sys",
+                "flashtalking", "sizmek", "innovid", "spotxchange",
+                "springserve", "aniview", "vidazoo", "connatix",
+                "teads", "yieldmo", "gumgum", "primis", "venatus",
+                "setupad", "adpushup", "ezoic", "livecam", "live-cam",
+                "stripchat", "bongacams", "chaturbate", "camsoda"};
+        for (String pattern : patterns) {
+            if (u.contains(pattern)) {
                 return true;
             }
         }

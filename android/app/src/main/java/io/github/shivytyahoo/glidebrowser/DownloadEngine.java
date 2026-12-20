@@ -56,6 +56,7 @@ public final class DownloadEngine {
     }
 
     public static Map<String, String> headersFor(Candidate candidate) {
+        if (candidate == null) return HttpUtil.headers(null, null, null);
         String referer = candidate.pageUrl;
         if (candidate.url != null && candidate.url.contains("f4splay.vip")) {
             referer = "https://f4splay.vip/";
@@ -81,6 +82,7 @@ public final class DownloadEngine {
 
     /** Bytes per second reading the first segment; -1 when unusable. */
     public static long measureSpeed(Candidate candidate) {
+        if (candidate == null || candidate.url == null) return -1;
         try {
             HlsPlaylist playlist = probe(candidate);
             if (playlist.isMaster && !playlist.variants.isEmpty()) {
@@ -116,6 +118,10 @@ public final class DownloadEngine {
                                 final HlsPlaylist.Variant variant,
                                 final HlsPlaylist.AudioRendition audio,
                                 final String title, final Listener listener) {
+        if (candidate == null || candidate.url == null) {
+            if (listener != null) listener.onDone(false, "No stream to download");
+            return;
+        }
         if (!begin(listener)) return;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -146,7 +152,8 @@ public final class DownloadEngine {
                                 audioFile, segmentProgress(listener, "Downloading audio"));
                     }
                     finishMedia(ctx, videoFile, audioFile, title, listener, dir);
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    logCandidate("DOWNLOAD failed: " + e);
                     fail(listener, e);
                 } finally {
                     end();
@@ -158,6 +165,10 @@ public final class DownloadEngine {
     public static void startDash(final Context ctx, final Candidate candidate,
                                  final String representationId,
                                  final String title, final Listener listener) {
+        if (candidate == null || candidate.url == null) {
+            if (listener != null) listener.onDone(false, "No stream to download");
+            return;
+        }
         if (!begin(listener)) return;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -185,7 +196,8 @@ public final class DownloadEngine {
                                 segmentProgress(listener, "Downloading audio"));
                     }
                     finishMedia(ctx, videoFile, audioFile, title, listener, dir);
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    logCandidate("DOWNLOAD failed: " + e);
                     fail(listener, e);
                 } finally {
                     end();
@@ -196,6 +208,10 @@ public final class DownloadEngine {
 
     public static void startDirect(final Context ctx, final Candidate candidate,
                                    final String title, final Listener listener) {
+        if (candidate == null || candidate.url == null) {
+            if (listener != null) listener.onDone(false, "No stream to download");
+            return;
+        }
         if (!begin(listener)) return;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -222,7 +238,8 @@ public final class DownloadEngine {
                             });
                     publish(ctx, out, safeName(title) + "." + ext, listener);
                     cleanup(dir);
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    logCandidate("DOWNLOAD failed: " + e);
                     fail(listener, e);
                 } finally {
                     end();
@@ -253,7 +270,8 @@ public final class DownloadEngine {
                     File audioFile = new File(dir, "audio." + audio.extension());
                     downloadFormat(audio, audioFile, listener, "Downloading audio", 80, 92);
                     finishMedia(ctx, videoFile, audioFile, title, listener, dir);
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    logCandidate("DOWNLOAD failed: " + e);
                     fail(listener, e);
                 } finally {
                     end();
@@ -375,7 +393,7 @@ public final class DownloadEngine {
         PauseGate.paused = false;
     }
 
-    private static void fail(Listener listener, Exception e) {
+    private static void fail(Listener listener, Throwable e) {
         if (PauseGate.cancelled) {
             listener.onDone(false, "Download cancelled. Finished parts are kept, "
                     + "so starting again resumes.");
@@ -391,7 +409,10 @@ public final class DownloadEngine {
     }
 
     private static File workDir(Context ctx, String key) {
-        File base = new File(ctx.getExternalFilesDir(null), "downloads-work");
+        File ext = ctx.getExternalFilesDir(null);
+        File base = new File(ext != null ? ext : ctx.getFilesDir(),
+                "downloads-work");
+        if (key == null) key = "video";
         File dir = new File(base, Integer.toHexString(key.hashCode()));
         if (!dir.exists()) dir.mkdirs();
         return dir;
@@ -494,5 +515,167 @@ public final class DownloadEngine {
 
     public static boolean isSampleOrAd(String url) {
         return PageSourceExtractor.isAdUrl(url);
+    }
+
+    private static final java.util.List<String> DIAGNOSTICS =
+            java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+
+    public static void logCandidate(String line) {
+        DIAGNOSTICS.add(line);
+        while (DIAGNOSTICS.size() > 600) DIAGNOSTICS.remove(0);
+    }
+
+    public static String diagnostics() {
+        StringBuilder sb = new StringBuilder();
+        synchronized (DIAGNOSTICS) {
+            for (String line : DIAGNOSTICS) sb.append(line).append('\n');
+        }
+        return sb.length() == 0 ? "(no candidates seen yet)" : sb.toString();
+    }
+
+    /**
+     * Background probe for a sniffed candidate. This NEVER gates the
+     * download chip: the chip shows immediately on strong candidates
+     * and this probe only ranks them for the download choice.
+     *
+     * Hard rejection is reserved for proof the stream is not the
+     * main video (ad/sample/live-cam URL, live or tiny playlist,
+     * known tiny/short file). Every inconclusive outcome — HTTP 403,
+     * timeout, DNS failure, unknown size/duration — keeps the
+     * candidate, ranked below verified ones. Probes reuse the
+     * headers the stream was sniffed with (referer/origin/UA/cookie).
+     */
+    public static int probeCandidate(Candidate candidate) {
+        if (candidate == null || candidate.url == null) return Candidate.PROBE_REJECTED;
+        try {
+            if (isSampleOrAd(candidate.url) || candidate.url.contains("/0/0/")) {
+                return finishProbe(candidate, Candidate.PROBE_REJECTED,
+                        "ad/sample/live URL");
+            }
+            if (candidate.type == Candidate.TYPE_HLS) {
+                HlsPlaylist playlist = probe(candidate);
+                if (playlist.isMaster && !playlist.variants.isEmpty()) {
+                    HlsPlaylist.Variant best = playlist.variants.get(0);
+                    for (HlsPlaylist.Variant v : playlist.variants) {
+                        if (v.bandwidth > best.bandwidth) best = v;
+                        if (v.height > candidate.height) candidate.height = v.height;
+                        if (v.url != null) candidate.variantUrls.add(v.url);
+                    }
+                    String text = HttpUtil.fetchText(best.url, headersFor(candidate));
+                    playlist = HlsPlaylist.parse(text, best.url);
+                }
+                if (playlist.isLive) {
+                    return finishProbe(candidate, Candidate.PROBE_REJECTED,
+                            "live playlist segments=" + playlist.segments.size());
+                }
+                if (playlist.totalDuration > 0) {
+                    candidate.durationMs =
+                            (long) (playlist.totalDuration * 1000);
+                }
+                if (playlist.segments.size() < 20) {
+                    return finishProbe(candidate, Candidate.PROBE_REJECTED,
+                            "short playlist segments=" + playlist.segments.size());
+                }
+                return finishProbe(candidate, Candidate.PROBE_VERIFIED,
+                        "HLS VOD segments=" + playlist.segments.size()
+                                + (candidate.height > 0
+                                        ? " height=" + candidate.height : ""));
+            }
+            if (candidate.type == Candidate.TYPE_DASH) {
+                DashPlaylist dash = probeDash(candidate);
+                if (dash.videoRepresentations().isEmpty()) {
+                    return finishProbe(candidate, Candidate.PROBE_REJECTED,
+                            "DASH without video representation");
+                }
+                for (DashPlaylist.Representation r : dash.videoRepresentations()) {
+                    if (r.height > candidate.height) candidate.height = r.height;
+                }
+                return finishProbe(candidate, Candidate.PROBE_VERIFIED,
+                        "DASH video tracks=" + dash.videoRepresentations().size()
+                                + (candidate.height > 0
+                                        ? " height=" + candidate.height : ""));
+            }
+            // Direct file: size first, duration/height when readable.
+            long size = -1;
+            try {
+                java.net.URLConnection conn = HttpUtil.open(candidate.url,
+                        headersFor(candidate));
+                if (conn instanceof java.net.HttpURLConnection) {
+                    ((java.net.HttpURLConnection) conn).setRequestMethod("HEAD");
+                }
+                size = conn.getContentLengthLong();
+                HttpUtil.disconnect(conn);
+            } catch (Exception e) {
+                logCandidate("PROBE direct HEAD inconclusive " + e.getMessage()
+                        + " " + candidate.url);
+            }
+            candidate.sizeBytes = size;
+            if (size > 0 && size < 2 * 1024 * 1024) {
+                return finishProbe(candidate, Candidate.PROBE_REJECTED,
+                        "direct tiny size=" + size);
+            }
+            long durationMs = -1;
+            android.media.MediaMetadataRetriever retriever =
+                    new android.media.MediaMetadataRetriever();
+            try {
+                retriever.setDataSource(candidate.url, headersFor(candidate));
+                String d = retriever.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (d != null) durationMs = Long.parseLong(d);
+                String w = retriever.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                String h = retriever.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                if (w != null && h != null) {
+                    candidate.height = Math.min(
+                            Integer.parseInt(w), Integer.parseInt(h));
+                }
+            } catch (Exception e) {
+                logCandidate("PROBE direct metadata inconclusive " + e.getMessage()
+                        + " " + candidate.url);
+            } finally {
+                try { retriever.release(); } catch (Exception ignored) { }
+            }
+            candidate.durationMs = durationMs;
+            boolean trusted = Candidate.trustedShortHost(candidate.url);
+            // Proven short (<60s) outside trusted short-clip hosts is
+            // an ad creative / preview, never the main video. This
+            // rejection must land before any download can start:
+            // direct files are probed before download selection.
+            if (!trusted && durationMs > 0 && durationMs < 60000) {
+                return finishProbe(candidate, Candidate.PROBE_REJECTED,
+                        "direct short durationMs=" + durationMs);
+            }
+            boolean ok = trusted ? (size < 0 || size >= 300 * 1024)
+                    : size >= 2 * 1024 * 1024 || durationMs >= 60000;
+            if (ok) {
+                return finishProbe(candidate, Candidate.PROBE_VERIFIED,
+                        "direct size=" + size + " durationMs=" + durationMs
+                                + (candidate.height > 0
+                                        ? " height=" + candidate.height : ""));
+            }
+            return finishProbe(candidate, Candidate.PROBE_INCONCLUSIVE,
+                    "direct unknown size=" + size + " durationMs=" + durationMs
+                            + " (kept, ranked below verified)");
+        } catch (Throwable e) {
+            // 403/timeout/DNS/etc: inconclusive, never a rejection.
+            return finishProbe(candidate, Candidate.PROBE_INCONCLUSIVE,
+                    "probe failed: " + e.getMessage()
+                            + " (kept, ranked below verified)");
+        }
+    }
+
+    private static int finishProbe(Candidate candidate, int state, String note) {
+        candidate.setProbe(state, note);
+        String tag = state == Candidate.PROBE_VERIFIED ? "ACCEPT probe"
+                : state == Candidate.PROBE_REJECTED ? "REJECT probe"
+                : "KEEP probe-inconclusive";
+        logCandidate(tag + " " + note + " " + candidate.url);
+        return state;
+    }
+
+    /** Compatibility wrapper: true only when fully verified. */
+    public static boolean validate(Candidate candidate) {
+        return probeCandidate(candidate) == Candidate.PROBE_VERIFIED;
     }
 }

@@ -82,20 +82,25 @@ Only download videos you have the right to download, or that a site allows. No D
 
 A complete hand-written Android browser in plain Java — no Gradle, no
 Compose, no heavy libraries. Build with `./android/build.sh`
-(Android SDK build-tools only).
+(Android SDK build-tools only; the VPN cores are fetched at build time).
 
-- Tabs, incognito tabs, omnibox with history/bookmark suggestions,
-  speed-dial home page, bookmarks, history, downloads list
-- Built-in ad blocking (host blocklist) with blocked count
-- IP Chakra VPN built in: system-wide WARP (WireGuard) with verified
-  exit IP, ad-blocking DNS while connected, always-on/kill-switch
-  settings link
-- LinkGrab video download built in: an orange "⬇ Video" button appears
-  on pages with video; quality picker with real resolutions, YouTube
-  up to 8K, fastest-server choice, pause/resume/cancel, merged MP4
-  saved to `Downloads/GlideBrowser`
-- Desktop site toggle, find in page, fullscreen video, file uploads,
-  long-press link menu, share, dark Material-style UI
+- Tabs and private tabs, omnibox with suggestions, speed-dial home,
+  bookmarks, history, downloads, desktop site, find in page,
+  fullscreen video, file uploads, share
+- Anti-detect ad blocking: blocked requests get plausible empty
+  answers and bait elements stay in place, so sites do not realise
+  an ad blocker is on; popup/popunder and overlay click-traps on
+  videos are blocked too
+- IP Chakra VPN built in, system-wide: WARP (WireGuard), Xray
+  stealth (VLESS/Reality, Hysteria2, Trojan, Shadowsocks, VMess —
+  import your own links) and OpenVPN country servers with flags.
+  Fastest picks WARP first and measures real ping/speed for relays;
+  "Connected" is shown only after the exit IP is verified
+- LinkGrab video download built in: the download button appears
+  while a video plays and downloads the exact playing video, never
+  an ad — quality picker with real resolutions, YouTube up to 8K
+  merged into a single MP4, fastest-server choice,
+  pause/resume/cancel, saved to `Downloads/GlideBrowser`
 
 The older Kotlin/Compose code in `androidApp/`/`shared/` is untouched;
 the desktop version will be built later.
